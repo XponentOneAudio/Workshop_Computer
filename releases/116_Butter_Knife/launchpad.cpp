@@ -1,0 +1,554 @@
+// Launchpad USB host driver and LED renderer. Runs entirely on core 1.
+//
+// The MIDI host class driver follows the one in 33_drumdrum (Pico SDK
+// 2.2.0 / TinyUSB 0.18 has no MIDI host driver of its own), adding an
+// OUT endpoint so we can light the Launchpad's LEDs and put it into
+// Programmer mode.
+//
+// Launchpad Programmer mode layout (Launchpad X and Mini MK3):
+//
+//    91 92 93 94 95 96 97 98 | 99 (logo)        <- top row, CC
+//    81 82 83 84 85 86 87 88 | 89               <- right column, CC
+//    ...                     | ..
+//    11 12 13 14 15 16 17 18 | 19
+//
+// Grid pads send/receive notes 11..88 (row*10 + column, row 1 at the
+// bottom). The buttons send/receive CCs. An LED is lit by sending the
+// same note/CC back on channel 1 with the palette colour as the value.
+
+#include "launchpad.h"
+#include "shared.h"
+
+#include "tusb.h"
+#include "host/usbh_pvt.h"
+#include "class/midi/midi.h"
+#include "bsp/board_api.h"
+#include "pico/time.h"
+
+#include <string.h>
+
+// ── Palette colours (Launchpad default palette) ──────────────────────
+enum : uint8_t {
+    C_OFF = 0, C_DIM = 1, C_GREY = 2, C_WHITE = 3,
+    C_RED = 5, C_RED_DIM = 7,
+    C_ORANGE = 9, C_ORANGE_DIM = 11,
+    C_YELLOW = 13, C_YELLOW_DIM = 15,
+    C_GREEN = 21, C_GREEN_DIM = 23,
+    C_CYAN = 37, C_CYAN_DIM = 39,
+    C_BLUE = 45, C_BLUE_DIM = 47,
+    C_PURPLE = 49, C_PURPLE_DIM = 51,
+    C_MAGENTA = 53, C_MAGENTA_DIM = 55,
+    C_PINK = 57, C_PINK_DIM = 59,
+};
+
+// ── Driver state ─────────────────────────────────────────────────────
+static volatile bool s_connected = false;
+static bool     s_fresh       = false;  // just configured: send setup
+static uint8_t  s_dev_addr    = 0;
+static uint8_t  s_ep_in       = 0;
+static uint8_t  s_ep_out      = 0;
+static uint16_t s_ep_in_size  = 64;
+static uint16_t s_ep_out_size = 64;
+static uint8_t  s_num_cables  = 1;      // embedded jacks on the OUT endpoint
+static int8_t   s_led_cable   = -1;     // learnt from incoming pad messages
+static uint8_t  s_last_itf    = TUSB_INDEX_INVALID_8;
+
+static uint8_t  s_rx_buf[64];
+static uint8_t  s_tx_buf[64];
+static volatile bool s_tx_busy = false;
+
+// Outgoing USB-MIDI event packets waiting for the OUT endpoint.
+static uint8_t  s_stage[1024];
+static uint16_t s_stage_len = 0;
+
+// LED colour last sent, indexed by note/CC 0..99 (0xFF = unknown).
+static uint8_t  s_sent[100];
+
+// ── Event queue producer ─────────────────────────────────────────────
+static void PushEvent(uint8_t type, uint8_t d1, uint8_t d2)
+{
+    uint32_t head = gEvents.head;
+    uint32_t next = (head + 1) & (EVENT_QUEUE_SIZE - 1);
+    if (next == gEvents.tail) return;   // full: drop
+    gEvents.buf[head] = PackEvent(type, d1, d2);
+    __dmb();
+    gEvents.head = next;
+}
+
+// ── Outgoing packets ─────────────────────────────────────────────────
+static bool StagePacket(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    if (s_stage_len + 4u > sizeof(s_stage)) return false;
+    uint8_t* p = &s_stage[s_stage_len];
+    p[0] = b0; p[1] = b1; p[2] = b2; p[3] = b3;
+    s_stage_len += 4;
+    return true;
+}
+
+// Pack a complete SysEx message into USB-MIDI packets on one cable.
+static void StageSysex(uint8_t cable, const uint8_t* msg, int len)
+{
+    int i = 0;
+    while (len - i > 3) {
+        StagePacket((uint8_t)((cable << 4) | MIDI_CIN_SYSEX_START), msg[i], msg[i + 1], msg[i + 2]);
+        i += 3;
+    }
+    int rem = len - i;
+    uint8_t cin = (rem == 1) ? MIDI_CIN_SYSEX_END_1BYTE
+                : (rem == 2) ? MIDI_CIN_SYSEX_END_2BYTE
+                             : MIDI_CIN_SYSEX_END_3BYTE;
+    StagePacket((uint8_t)((cable << 4) | cin),
+                msg[i],
+                rem > 1 ? msg[i + 1] : 0,
+                rem > 2 ? msg[i + 2] : 0);
+}
+
+static void FlushOut(void)
+{
+    if (!s_connected || s_ep_out == 0 || s_tx_busy || s_stage_len == 0) return;
+    uint16_t max = s_ep_out_size < sizeof(s_tx_buf) ? s_ep_out_size : (uint16_t)sizeof(s_tx_buf);
+    max &= (uint16_t)~3u;
+    uint16_t n = s_stage_len < max ? s_stage_len : max;
+    memcpy(s_tx_buf, s_stage, n);
+    if (!usbh_edpt_claim(s_dev_addr, s_ep_out)) return;
+    if (!usbh_edpt_xfer(s_dev_addr, s_ep_out, s_tx_buf, n)) {
+        usbh_edpt_release(s_dev_addr, s_ep_out);
+        return;
+    }
+    s_tx_busy = true;
+    memmove(s_stage, s_stage + n, s_stage_len - n);
+    s_stage_len = (uint16_t)(s_stage_len - n);
+}
+
+// ── Incoming packets ─────────────────────────────────────────────────
+static void RearmRx(void)
+{
+    if (!s_connected || s_ep_in == 0) return;
+    if (!usbh_edpt_claim(s_dev_addr, s_ep_in)) return;
+    uint16_t len = s_ep_in_size > sizeof(s_rx_buf) ? (uint16_t)sizeof(s_rx_buf) : s_ep_in_size;
+    if (!usbh_edpt_xfer(s_dev_addr, s_ep_in, s_rx_buf, len)) {
+        usbh_edpt_release(s_dev_addr, s_ep_in);
+    }
+}
+
+static void HandlePacket(const uint8_t* p)
+{
+    uint8_t cable = p[0] >> 4;
+    uint8_t cin   = p[0] & 0x0F;
+    uint8_t d1    = p[2] & 0x7F;
+    uint8_t d2    = p[3] & 0x7F;
+
+    if (cin == MIDI_CIN_NOTE_ON || cin == MIDI_CIN_NOTE_OFF) {
+        if (cin == MIDI_CIN_NOTE_OFF) d2 = 0;
+        uint8_t row = d1 / 10, col = d1 % 10;
+        if (row >= 1 && row <= 8 && col >= 1 && col <= 8) {
+            s_led_cable = (int8_t)cable;
+            PushEvent(EV_PAD, d1, d2);
+        }
+    } else if (cin == MIDI_CIN_CONTROL_CHANGE) {
+        s_led_cable = (int8_t)cable;
+        PushEvent(EV_BUTTON, d1, d2);
+    }
+    // Aftertouch, SysEx replies etc. are ignored.
+}
+
+static void ClearDriverState(void)
+{
+    s_connected   = false;
+    s_fresh       = false;
+    s_dev_addr    = 0;
+    s_ep_in       = 0;
+    s_ep_out      = 0;
+    s_ep_in_size  = 64;
+    s_ep_out_size = 64;
+    s_num_cables  = 1;
+    s_led_cable   = -1;
+    s_last_itf    = TUSB_INDEX_INVALID_8;
+    s_tx_busy     = false;
+    s_stage_len   = 0;
+}
+
+// ── TinyUSB class driver callbacks ───────────────────────────────────
+static bool DrvInit(void)   { ClearDriverState(); return true; }
+static bool DrvDeinit(void) { ClearDriverState(); return true; }
+
+static bool DrvOpen(uint8_t rhport, uint8_t dev_addr,
+                    tusb_desc_interface_t const* itf_desc, uint16_t max_len)
+{
+    (void)rhport;
+    if (itf_desc->bInterfaceClass != TUSB_CLASS_AUDIO) return false;
+    if (itf_desc->bInterfaceSubClass != 1 && itf_desc->bInterfaceSubClass != 3) return false;
+    if (s_connected || s_dev_addr != 0) return false;   // one device only
+
+    uint8_t const* p   = (uint8_t const*)itf_desc;
+    uint8_t const* end = p + max_len;
+
+    // Find the MIDIStreaming interface.
+    uint8_t ms_itf = TUSB_INDEX_INVALID_8;
+    while (p < end) {
+        if (tu_desc_type(p) == TUSB_DESC_INTERFACE) {
+            tusb_desc_interface_t const* itf = (tusb_desc_interface_t const*)p;
+            if (itf->bInterfaceClass == TUSB_CLASS_AUDIO && itf->bInterfaceSubClass == 3) {
+                ms_itf = itf->bInterfaceNumber;
+                p = tu_desc_next(p);
+                break;
+            }
+        }
+        p = tu_desc_next(p);
+    }
+    if (ms_itf == TUSB_INDEX_INVALID_8) return false;
+
+    // Bulk endpoints, and the class-specific endpoint descriptor that
+    // follows each one (it says how many virtual cables it carries).
+    uint8_t  ep_in = 0, ep_out = 0;
+    uint16_t in_size = 64, out_size = 64;
+    uint8_t  cables = 1;
+    bool     last_was_out = false;
+    while (p < end) {
+        uint8_t dt = tu_desc_type(p);
+        if (dt == TUSB_DESC_INTERFACE) break;
+        if (dt == TUSB_DESC_ENDPOINT) {
+            tusb_desc_endpoint_t const* ep = (tusb_desc_endpoint_t const*)p;
+            last_was_out = false;
+            if (ep->bmAttributes.xfer == TUSB_XFER_BULK) {
+                if (!tuh_edpt_open(dev_addr, ep)) return false;
+                if (tu_edpt_dir(ep->bEndpointAddress) == TUSB_DIR_IN) {
+                    ep_in   = ep->bEndpointAddress;
+                    in_size = tu_edpt_packet_size(ep);
+                } else {
+                    ep_out   = ep->bEndpointAddress;
+                    out_size = tu_edpt_packet_size(ep);
+                    last_was_out = true;
+                }
+            }
+        } else if (dt == TUSB_DESC_CS_ENDPOINT && last_was_out && p[0] >= 4) {
+            cables = p[3] ? p[3] : 1;   // bNumEmbMIDIJack
+            if (cables > 16) cables = 16;
+        }
+        p = tu_desc_next(p);
+    }
+    if (ep_in == 0) return false;
+
+    s_dev_addr    = dev_addr;
+    s_ep_in       = ep_in;
+    s_ep_out      = ep_out;
+    s_ep_in_size  = in_size;
+    s_ep_out_size = out_size;
+    s_num_cables  = cables;
+    s_last_itf    = ms_itf;
+    return true;
+}
+
+static bool DrvSetConfig(uint8_t dev_addr, uint8_t itf_num)
+{
+    (void)itf_num;
+    s_connected = true;
+    s_fresh     = true;
+    RearmRx();
+    // Return the highest interface we claimed (see 33_drumdrum).
+    usbh_driver_set_config_complete(dev_addr, s_last_itf);
+    return true;
+}
+
+static bool DrvXferCb(uint8_t dev_addr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred)
+{
+    (void)dev_addr;
+    if (ep_addr == s_ep_out) {
+        s_tx_busy = false;
+        return true;
+    }
+    if (ep_addr != s_ep_in) return true;
+    if (result == XFER_RESULT_SUCCESS) {
+        for (uint32_t i = 0; i + 4 <= xferred; i += 4)
+            HandlePacket(&s_rx_buf[i]);
+    }
+    RearmRx();
+    return true;
+}
+
+static void DrvClose(uint8_t dev_addr)
+{
+    if (dev_addr == s_dev_addr) {
+        ClearDriverState();
+        gS.lpConnected = 0;
+        PushEvent(EV_DISCONNECT, 0, 0);
+    }
+}
+
+static usbh_class_driver_t const s_drivers[] = {
+    { "MIDI", DrvInit, DrvDeinit, DrvOpen, DrvSetConfig, DrvXferCb, DrvClose },
+};
+
+extern "C" usbh_class_driver_t const* usbh_app_driver_get_cb(uint8_t* driver_count)
+{
+    *driver_count = (uint8_t)(sizeof(s_drivers) / sizeof(s_drivers[0]));
+    return s_drivers;
+}
+
+// ── Programmer mode ──────────────────────────────────────────────────
+static void EnterProgrammerMode(void)
+{
+    // Launchpad X is device 0x0C, Launchpad Mini MK3 is 0x0D. Each
+    // ignores the other's message, so send both on every cable.
+    static const uint8_t lpx[]  = {0xF0, 0x00, 0x20, 0x29, 0x02, 0x0C, 0x0E, 0x01, 0xF7};
+    static const uint8_t mini[] = {0xF0, 0x00, 0x20, 0x29, 0x02, 0x0D, 0x0E, 0x01, 0xF7};
+    for (uint8_t c = 0; c < s_num_cables; c++) {
+        StageSysex(c, lpx, sizeof(lpx));
+        StageSysex(c, mini, sizeof(mini));
+    }
+}
+
+// ── LED rendering ────────────────────────────────────────────────────
+// Colours are computed from gS for every LED, then only changes are sent.
+
+static uint8_t s_want[100];
+
+static inline void SetPad(int r, int c, uint8_t colour)   // r, c 0-based, r=0 bottom
+{
+    s_want[(r + 1) * 10 + (c + 1)] = colour;
+}
+
+static void RenderSeq(void)
+{
+    const int length = gS.length;
+    const int page   = gS.seqPage;
+    const int scale  = gS.scale;
+    const int root   = gS.root;
+    const int cur    = gS.playing ? gS.step : -1;
+
+    for (int c = 0; c < 8; c++) {
+        int s = page * 8 + c;
+        bool inLen = s < length;
+        for (int r = 0; r < 8; r++) {
+            int degree = gS.seqRowOffset + r;
+            int note = DegreeToNote(degree, scale, root);
+            uint8_t col = C_OFF;
+            if (note < 0 || note > 127) {
+                col = C_OFF;
+            } else if (MaskTest(gS.seqNotes[s], note)) {
+                col = !inLen ? C_RED_DIM : (s == cur ? C_WHITE : C_CYAN);
+            } else if (s == cur) {
+                col = C_GREY;
+            } else if (inLen && ((note - root) % 12 + 12) % 12 == 0) {
+                col = C_BLUE_DIM;       // root rows, to keep your place
+            }
+            SetPad(r, c, col);
+        }
+    }
+}
+
+static void RenderKeyboard(bool quantised)
+{
+    const int scale = gS.scale, root = gS.root;
+    for (int r = 0; r < 8; r++) {
+        for (int c = 0; c < 8; c++) {
+            int note = gS.liveBase + c + 5 * r;
+            uint8_t col = C_OFF;
+            if (note >= 0 && note <= 127) {
+                if (MaskTest(gS.melSounding, note))
+                    col = quantised ? C_YELLOW : C_GREEN;
+                else if (((note - root) % 12 + 12) % 12 == 0)
+                    col = C_BLUE;
+                else if (NoteInScale(note, scale, root))
+                    col = C_DIM;
+            }
+            SetPad(r, c, col);
+        }
+    }
+}
+
+static void RenderDrums(void)
+{
+    const int length = gS.length;
+    const int base   = gS.drumPage * 16;
+    const int lane   = gS.drumLane;
+    const int cur    = gS.playing ? gS.step : -1;
+    const uint32_t steps  = gS.drumSteps[lane];
+    const uint32_t accent = gS.drumAccent[lane];
+
+    // Rows 8-7: steps. Rows 6-5: accents for the same steps.
+    for (int i = 0; i < 16; i++) {
+        int s = base + i;
+        int r = (i < 8) ? 7 : 6;
+        int c = i & 7;
+        bool on = (steps >> s) & 1u;
+        bool acc = (accent >> s) & 1u;
+        bool inLen = s < length;
+        uint8_t col;
+        if (!inLen)        col = on ? C_RED_DIM : C_OFF;
+        else if (s == cur) col = on ? C_WHITE : C_GREY;
+        else               col = on ? C_ORANGE : C_DIM;
+        SetPad(r, c, col);
+
+        uint8_t acol;
+        if (!inLen)        acol = C_OFF;
+        else if (acc && on) acol = C_RED;
+        else if (acc)      acol = C_RED_DIM;
+        else if (s == cur) acol = C_GREY;
+        else               acol = on ? C_DIM : C_OFF;
+        SetPad(r - 2, c, acol);
+    }
+
+    // Rows 4-1, columns 1-4: drum pads. Columns 5-8: mutes.
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            int l = r * 4 + c;
+            bool muted = (gS.drumMute >> l) & 1u;
+            uint8_t col;
+            if ((gS.drumFlash >> l) & 1u)  col = C_GREEN;
+            else if (l == lane)            col = C_WHITE;
+            else if (muted)                col = C_RED_DIM;
+            else if (gS.drumSteps[l])      col = C_YELLOW;
+            else                           col = C_YELLOW_DIM;
+            SetPad(r, c, col);
+            SetPad(r, c + 4, muted ? C_RED : C_GREEN_DIM);
+        }
+    }
+}
+
+static void RenderSoundPage(void)
+{
+    static const uint8_t family[8] = {
+        C_RED_DIM, C_ORANGE_DIM, C_YELLOW_DIM, C_GREEN_DIM,
+        C_CYAN_DIM, C_BLUE_DIM, C_PURPLE_DIM, C_MAGENTA_DIM,
+    };
+    int current = (gS.mode == MODE_DRUM) ? gS.drumProgram : gS.melProgram;
+    for (int r = 0; r < 8; r++) {
+        for (int c = 0; c < 8; c++) {
+            int idx = gS.soundBank * 64 + (7 - r) * 8 + c;
+            // General MIDI groups programs in families of eight.
+            SetPad(r, c, idx == current ? (uint8_t)C_WHITE : family[(idx >> 3) & 7]);
+        }
+    }
+}
+
+static void RenderLengthPage(void)
+{
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++)
+            SetPad(r, c, C_OFF);
+    for (int i = 0; i < MAX_STEPS; i++) {
+        int r = 7 - (i >> 3), c = i & 7;
+        uint8_t col = C_OFF;
+        if (i == gS.length - 1) col = C_GREEN;
+        else if (i < gS.length) col = C_GREEN_DIM;
+        else                    col = C_DIM;
+        SetPad(r, c, col);
+    }
+}
+
+static void RenderScalePage(void)
+{
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++)
+            SetPad(r, c, C_OFF);
+    for (int c = 0; c < 8; c++)
+        SetPad(7, c, c == gS.scale ? C_WHITE : C_PURPLE_DIM);
+    // Root note, laid out like a piano: white keys on row 1, black on row 2.
+    static const int8_t white[7] = {0, 2, 4, 5, 7, 9, 11};
+    static const int8_t black[8] = {-1, 1, 3, -1, 6, 8, 10, -1};
+    for (int c = 0; c < 7; c++)
+        SetPad(0, c, white[c] == gS.root ? C_BLUE : C_GREY);
+    for (int c = 0; c < 8; c++)
+        if (black[c] >= 0)
+            SetPad(1, c, black[c] == gS.root ? C_BLUE : C_DIM);
+}
+
+static void Render(void)
+{
+    memset(s_want, 0, sizeof(s_want));
+
+    switch (gS.page) {
+        case PAGE_SOUND:  RenderSoundPage();  break;
+        case PAGE_LENGTH: RenderLengthPage(); break;
+        case PAGE_SCALE:  RenderScalePage();  break;
+        default:
+            switch (gS.mode) {
+                case MODE_SEQ:   RenderSeq();             break;
+                case MODE_LIVE:  RenderKeyboard(false);   break;
+                case MODE_LIVEQ: RenderKeyboard(true);    break;
+                default:         RenderDrums();           break;
+            }
+    }
+
+    // Top row: arrows + mode buttons.
+    bool arrowsUD = gS.page == PAGE_NONE && gS.mode != MODE_DRUM;
+    bool arrowsLR = (gS.page == PAGE_NONE && (gS.mode == MODE_SEQ || gS.mode == MODE_DRUM))
+                    || gS.page == PAGE_SOUND;
+    s_want[91] = arrowsUD ? C_DIM : C_OFF;
+    s_want[92] = arrowsUD ? C_DIM : C_OFF;
+    s_want[93] = arrowsLR ? C_DIM : C_OFF;
+    s_want[94] = arrowsLR ? C_DIM : C_OFF;
+    static const uint8_t modeOn[4]  = {C_CYAN, C_GREEN, C_YELLOW, C_ORANGE};
+    static const uint8_t modeOff[4] = {C_CYAN_DIM, C_GREEN_DIM, C_YELLOW_DIM, C_ORANGE_DIM};
+    for (int m = 0; m < 4; m++)
+        s_want[95 + m] = (gS.mode == m) ? modeOn[m] : modeOff[m];
+
+    // Logo flashes on the beat.
+    s_want[99] = (gS.playing && (gS.step & 3) == 0) ? C_WHITE : C_OFF;
+
+    // Right column, top to bottom.
+    s_want[89] = gS.playing ? C_GREEN : C_GREEN_DIM;                 // Play
+    s_want[79] = gS.rec ? C_RED : C_RED_DIM;                         // Rec
+    s_want[69] = gS.clearHeld ? C_ORANGE : C_ORANGE_DIM;             // Clear
+    s_want[59] = gS.page == PAGE_SOUND  ? C_PINK   : C_PINK_DIM;     // Sound
+    s_want[49] = gS.page == PAGE_LENGTH ? C_GREEN  : C_GREEN_DIM;    // Length
+    s_want[39] = gS.page == PAGE_SCALE  ? C_PURPLE : C_PURPLE_DIM;   // Scale
+    s_want[29] = C_OFF;
+    s_want[19] = C_MAGENTA_DIM;                                      // Panic
+}
+
+static void SendLedChanges(void)
+{
+    // Before any pad is pressed we don't know which port the Launchpad
+    // listens on in Programmer mode, so light on every cable until then.
+    uint8_t first = 0, last = (uint8_t)(s_num_cables - 1);
+    if (s_led_cable >= 0) first = last = (uint8_t)s_led_cable;
+
+    for (int i = 11; i <= 99; i++) {
+        int row = i / 10, col = i % 10;
+        if (col == 0) continue;
+        bool isPad = row >= 1 && row <= 8 && col >= 1 && col <= 8;
+        if (s_want[i] == s_sent[i]) continue;
+        if (s_stage_len + 4u * (last - first + 1) > sizeof(s_stage)) break;
+        for (uint8_t cable = first; cable <= last; cable++) {
+            if (isPad)
+                StagePacket((uint8_t)((cable << 4) | MIDI_CIN_NOTE_ON), 0x90, (uint8_t)i, s_want[i]);
+            else
+                StagePacket((uint8_t)((cable << 4) | MIDI_CIN_CONTROL_CHANGE), 0xB0, (uint8_t)i, s_want[i]);
+        }
+        s_sent[i] = s_want[i];
+    }
+}
+
+// ── Core 1 main loop ─────────────────────────────────────────────────
+void LaunchpadCore1Main(void)
+{
+    board_init();
+    tusb_init();
+
+    uint32_t lastRender = 0;
+    uint32_t connectTime = 0;
+
+    while (true) {
+        tuh_task();
+
+        if (s_connected && s_fresh) {
+            s_fresh = false;
+            connectTime = time_us_32();
+            memset(s_sent, 0xFF, sizeof(s_sent));   // force a full redraw
+            EnterProgrammerMode();
+            gS.lpConnected = 1;
+        }
+
+        uint32_t now = time_us_32();
+        // Give the Launchpad a moment to switch modes before the first frame.
+        if (s_connected && (now - connectTime) > 100000 && (now - lastRender) > 8000) {
+            lastRender = now;
+            Render();
+            SendLedChanges();
+        }
+
+        FlushOut();
+    }
+}

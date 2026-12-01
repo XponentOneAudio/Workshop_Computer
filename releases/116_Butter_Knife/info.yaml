@@ -1,0 +1,111 @@
+draft: true
+Name: Butter Knife
+short-description: Launchpad step sequencer and live keyboard that plays a synth over TRS MIDI
+Language: C++ (Pico SDK)
+Creator: XponentOneAudio
+Version: "0.1"
+Status: Beta
+License: MIT
+date-created: 2026-12-01
+
+tags:
+  - midi
+  - sequencer
+  - drums
+  - launchpad
+  - usb-host
+
+summary: |
+  Turns a Novation Launchpad X (or Mini MK3), plugged into the USB-C port, into a polyphonic melodic
+  step sequencer, a live keyboard (immediate or quantised to the step grid) and a 16-lane drum
+  sequencer. The result is sent as **TRS MIDI** from Pulse Out 1 (tip) and CV Out 1 (ring, +5 V)
+  using a stereo-to-dual-mono cable, for synths such as the Sebsongs Modular Bread & Butter.
+  Melodic notes go out on channel 1 and drums on channel 10.
+
+uf2:
+  - path: butter_knife.uf2
+    name: Butter Knife 0.1
+
+panel:
+  inputs:
+    - id: PulseIn1
+      name: Clock In
+      type: pulse
+      description: One pulse per 16th note; takes over from the internal clock while pulses arrive
+    - id: PulseIn2
+      name: Reset
+      type: pulse
+      description: Next step is step 1
+  outputs:
+    - id: PulseOut1
+      name: MIDI (TRS tip)
+      type: other
+      description: Serial MIDI data at 31,250 baud. Wire to the tip of a TRS Type A plug
+    - id: CVOut1
+      name: MIDI +5 V (TRS ring)
+      type: other
+      description: Steady +5 V current source for MIDI. Wire to the ring of a TRS Type A plug
+    - id: PulseOut2
+      name: Clock Out
+      type: pulse
+      description: 16th-note clock while playing
+    - id: CVOut2
+      name: Pitch
+      type: cv
+      description: 1V/oct pitch of the latest melodic note
+    - id: AudioOut1
+      name: Gate
+      type: cv
+      description: +5 V while any melodic note is sounding
+    - id: AudioOut2
+      name: Kick Trigger
+      type: cv
+      description: Trigger whenever drum lane 1 (kick) plays
+
+controls:
+  switch:
+    up:
+      name: Start
+      description: Start the sequencer
+    middle:
+      name: Stop
+      description: Stop the sequencer (when moved from Up)
+    tap:
+      name: Reset
+      description: Back to step 1
+  knobs:
+    - main:
+        name: Tempo
+        description: 40-200 BPM; ignored while an external clock is patched
+      x:
+        name: Gate Length
+        description: Length of sequenced melodic notes, 5-95% of a step
+      y:
+        name: Drum Velocity
+        description: Velocity of non-accented drum hits
+  leds:
+    - display: list
+      items:
+        - id: LED0
+          name: Step
+          description: Flashes on each step
+        - id: LED1
+          name: Playing
+        - id: LED2
+          name: Record
+          description: Recording armed
+        - id: LED3
+          name: Launchpad
+          description: Launchpad connected
+        - id: LED4
+          name: Ext Clock
+          description: Following Pulse In 1
+        - id: LED5
+          name: MIDI
+          description: MIDI activity
+
+host:
+  usb:
+    - name: Novation Launchpad X / Mini MK3
+      role: midi
+      description: USB host. The Launchpad is switched to Programmer mode automatically. A powered hub is recommended because of the Launchpad's power draw
