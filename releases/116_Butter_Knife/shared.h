@@ -30,6 +30,73 @@ enum Page : uint8_t {
     PAGE_SOUND  = 1,  // program (instrument / kit) picker
     PAGE_LENGTH = 2,  // pattern length
     PAGE_SCALE  = 3,  // scale + root
+    PAGE_MIX    = 4,  // volume, pan, reverb, bend range ... (MIDI CCs)
+};
+
+// ── Trig conditions (Elektron style) ─────────────────────────────────
+// Every drum step and every melodic step has a condition. Index 0 means
+// "always". The picker shows them in this order, eight per row.
+enum CondType : uint8_t {
+    COND_PROB,     // a = percent chance
+    COND_RATIO,    // plays on loop a of every b
+    COND_FILL,     // only while Fill is held
+    COND_NFILL,    // only while Fill is not held
+    COND_FIRST,    // only on the first loop after Play
+    COND_NFIRST,   // every loop except the first
+    COND_PRE,      // same result as the previous condition on this track
+    COND_NPRE,     // opposite result to the previous condition
+};
+
+struct TrigCond {
+    uint8_t type, a, b;
+};
+
+static const TrigCond kConds[] = {
+    // Row 1: probability
+    {COND_PROB, 100, 0}, {COND_PROB, 88, 0}, {COND_PROB, 75, 0}, {COND_PROB, 63, 0},
+    {COND_PROB, 50, 0},  {COND_PROB, 38, 0}, {COND_PROB, 25, 0}, {COND_PROB, 13, 0},
+    // Row 2: ratios
+    {COND_RATIO, 1, 2}, {COND_RATIO, 2, 2}, {COND_RATIO, 1, 3}, {COND_RATIO, 2, 3},
+    {COND_RATIO, 3, 3}, {COND_RATIO, 1, 4}, {COND_RATIO, 2, 4}, {COND_RATIO, 3, 4},
+    // Row 3
+    {COND_RATIO, 4, 4}, {COND_RATIO, 1, 8}, {COND_RATIO, 4, 8}, {COND_RATIO, 8, 8},
+    {COND_FILL, 0, 0},  {COND_NFILL, 0, 0}, {COND_FIRST, 0, 0}, {COND_NFIRST, 0, 0},
+    // Row 4
+    {COND_PRE, 0, 0},   {COND_NPRE, 0, 0},
+};
+
+#define NUM_CONDS ((int)(sizeof(kConds) / sizeof(kConds[0])))
+
+// ── MIX page ─────────────────────────────────────────────────────────
+// Faders are 7 pads tall (rows 1-7); the top row holds switches/actions.
+enum MixParam : uint8_t {
+    MIX_VOLUME = 0,   // CC 7,   per channel
+    MIX_PAN,          // CC 10,  per channel
+    MIX_EXPRESSION,   // CC 11,  per channel
+    MIX_REVERB,       // CC 91,  per channel (reverb send level)
+    MIX_DECAY,        // CC 12,  global reverb decay
+    MIX_BEND,         // RPN 0,  per channel, semitones
+    MIX_TUNE,         // RPN 2,  per channel, semitones (signed)
+    MIX_MASTER,       // SysEx device control: master volume, global
+    MIX_NUM
+};
+
+struct ChanMix {
+    uint8_t vol, pan, expr, rev, bend;
+    int8_t  tune;
+    uint8_t hold, sost;
+};
+
+// Seven fader positions per parameter (bottom → top).
+static const int16_t kMixLevels[MIX_NUM][7] = {
+    {0, 21, 42, 64, 85, 106, 127},   // volume
+    {0, 21, 42, 64, 85, 106, 127},   // pan (centre = row 4)
+    {0, 21, 42, 64, 85, 106, 127},   // expression
+    {0, 21, 42, 64, 85, 106, 127},   // reverb send
+    {0, 21, 42, 64, 85, 106, 127},   // reverb decay
+    {0, 1, 2, 4, 7, 12, 24},         // bend range
+    {-12, -7, -5, 0, 5, 7, 12},      // coarse tune (centre = row 4)
+    {0, 21, 42, 64, 85, 106, 127},   // master volume
 };
 
 struct SharedState {
@@ -61,6 +128,25 @@ struct SharedState {
     uint8_t  soundBank;    // 0..1, which half of the 128 programs is shown
     uint8_t  drumLane;     // selected lane 0..15
     uint8_t  clearHeld;
+    uint8_t  fillHeld;
+
+    // ── Trig conditions, drum sounds ─────────────────────────────────
+    uint8_t  drumCond[NUM_LANES][MAX_STEPS];   // index into kConds
+    uint8_t  seqCond[MAX_STEPS];
+    uint8_t  laneNote[NUM_LANES];              // MIDI note each drum lane plays
+
+    // A step pad being held: the condition picker is shown over the
+    // half of the grid that the held pad isn't in.
+    uint8_t  holdActive;
+    uint8_t  holdPickerLow;   // 1 = picker on rows 1-4, 0 = rows 5-8
+    uint8_t  holdCond;        // condition of the held step
+
+    // ── MIX page ─────────────────────────────────────────────────────
+    ChanMix  mix[2];          // 0 = melodic (ch 1), 1 = drums (ch 10)
+    uint8_t  mixTarget;       // which of mix[] the faders show
+    uint8_t  revDecay;
+    uint8_t  masterVol;
+    uint8_t  mixLast;         // last fader touched (Left/Right fine-tune it)
 
     // ── Activity, for lighting ───────────────────────────────────────
     uint32_t melSounding[4];   // melodic notes currently on (any source)
@@ -134,9 +220,10 @@ static inline bool MaskTest(const volatile uint32_t* m, int note)
     return (m[note >> 5] >> (note & 31)) & 1u;
 }
 
-// General MIDI percussion notes, one per drum lane. Lanes 0-3 sit on
+// Default General MIDI percussion notes, one per drum lane (each lane can
+// be changed by holding its pad and pressing Up / Down). Lanes 0-3 sit on
 // the bottom row of the 4x4 drum pad block.
-static const uint8_t kDrumNotes[NUM_LANES] = {
+static const uint8_t kDefaultDrumNotes[NUM_LANES] = {
     36, // Kick
     38, // Snare
     42, // Closed hat

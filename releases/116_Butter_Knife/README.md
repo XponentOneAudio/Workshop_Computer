@@ -11,6 +11,8 @@ Plug a Novation **Launchpad X** (or Launchpad Mini MK3) into the Computer's USB-
 | **LIVE-Q** | Custom (yellow) | The same keyboard, but each note waits for the next 16th-note step |
 | **DRUM** | Capture MIDI (orange) | 16-lane drum step sequencer with accents, mutes and playable pads |
 
+Every step can have an **Elektron-style trig condition** (probability, loop ratios like 1:4, Fill, First, PRE). A **MIX** page sends the Bread & Butter's other MIDI messages: volume, pan, expression, reverb, bend range, tuning, master volume, hold and sostenuto.
+
 Melodic notes go out on **MIDI channel 1** and drums on **channel 10**.
 
 > **Status: beta.** It builds and its sequencer logic has been tested on a desktop computer with simulated input, but it hasn't yet been tried with a real Launchpad and Bread & Butter. Please report what works and what doesn't.
@@ -73,8 +75,8 @@ The Computer's USB-C port has a power budget of about **150 mA**. A Launchpad wi
  │        grid            │ [Sound]
  │                        │ [Length]
  │                        │ [Scale]
- │                        │ [ – ]
- │                        │ [Panic]
+ │                        │ [Fill]
+ │                        │ [Mix]
  └────────────────────────┘
 ```
 
@@ -82,11 +84,13 @@ The Computer's USB-C port has a power budget of about **150 mA**. A Launchpad wi
 - **Record** arms recording. While armed and playing, notes from LIVE, LIVE-Q and the drum pads are written into the pattern, snapped to the nearest step.
 - **Clear**: tap to clear the melodic pattern (in SEQ / LIVE / LIVE-Q) or the selected drum lane (in DRUM). **Hold Clear and press a pad** to clear only that step (SEQ) or that lane (drum pads).
 - **Sound / Length / Scale** open settings pages over the grid. Press the same button again, or any mode button, to go back.
-- **Panic** sends all-notes-off and re-sends the bank and program settings to the synth.
+- **Fill** (hold): while held, steps with the FILL condition play and steps with !FILL don't.
+- **Mix** opens the MIX page (see below). The Panic button is on that page.
 
 ### SEQ: melodic step sequencer
 
-- Columns are steps and rows are scale notes, low at the bottom. Press a pad to add or remove a note. A step can hold several notes, so it can play chords.
+- Columns are steps and rows are scale notes, low at the bottom. Press a pad to add a note; tap a lit pad to remove it. A step can hold several notes, so it can play chords.
+- **Hold** a note pad to set the step's trig condition (see below). The condition applies to every note in that step. Steps with a condition are purple.
 - **Left / Right** move through the four pages of 8 steps. **Up / Down** move by an octave.
 - Root-note rows are lit dim blue so you can keep your place. The playhead is white.
 - While stopped, adding a note plays it so you can hear it.
@@ -117,10 +121,59 @@ Drum pad lanes (General MIDI notes), bottom row first:
 | row 4 | Pedal hat 44 | Cowbell 56 | Tambourine 54 | Maracas 70 |
 
 - Press a drum pad to play it and select its lane. The step and accent rows then show that lane.
+- **Hold a drum pad and press Up / Down** to change the note (sound) that pad and its lane play, one MIDI note at a time. Each new note plays as you step through so you can hear it. The pattern keeps its steps.
+- **Hold a step pad** (rows 8–7) to set that step's trig condition. Steps with a condition are pink.
 - **Left / Right** switch between steps 1–16 and 17–32 when the pattern is longer than 16 steps.
 - While recording, a pad hit at velocity 110 or more is recorded as an accent.
 
 Which of these sounds exist depends on the Bread & Butter's drum kit. The notes follow the General MIDI drum map.
+
+### Trig conditions
+
+Hold any step pad, in SEQ or DRUM, and a **condition picker** appears over the other half of the grid:
+
+| Picker row | Options (left → right) |
+|---|---|
+| 1 | Probability: **100%** (always, the default), 88, 75, 63, 50, 38, 25, 13% (green → red) |
+| 2 | Loop ratios **1:2, 2:2, 1:3, 2:3, 3:3, 1:4, 2:4, 3:4** (purple) |
+| 3 | **4:4, 1:8, 4:8, 8:8**, **FILL, !FILL** (blue), **1ST, !1ST** (cyan) |
+| 4 | **PRE, !PRE** (magenta) |
+
+Press an option while still holding the step, or press **Up / Down** to step through the list. The current choice is white. Release the step and it keeps the condition (it isn't removed, even though a tap would remove it).
+
+- **Probability**: the step plays with that chance each time it comes round.
+- **A:B**: plays on loop A of every B loops. For example, 1:4 plays on the first of every four times through the pattern and 4:4 on the fourth. The loop count starts at the first loop when you press Play, or after a reset.
+- **FILL / !FILL**: plays only while the **Fill** button is held / only while it isn't.
+- **1ST / !1ST**: plays only on the first loop after Play / on every loop except the first.
+- **PRE / !PRE**: plays if the previous conditional step on the same lane (or the melodic track) played / didn't play. A PRE step doesn't change that result itself, as on Elektron machines.
+
+### MIX page (Mix button)
+
+The other MIDI messages from the Bread & Butter's implementation:
+
+```
+ row 8:  [Ch 1/10] [Hold] [Sostenuto] [PANIC] [Reset ctrls]
+ rows 7-1:  eight faders, 7 positions each
+           Vol  Pan  Expr  Rev  Decay  Bend  Tune  Master
+```
+
+| Column | Message | Channel |
+|---|---|---|
+| Vol | CC 7 channel volume | selected |
+| Pan | CC 10 pan (middle = centre) | selected |
+| Expr | CC 11 expression | selected |
+| Rev | CC 91 reverb send level | selected |
+| Decay | CC 12 effect control 1: global reverb decay | channel 1 |
+| Bend | RPN 0 pitch-bend range: 0, 1, 2, 4, 7, 12, 24 semitones | selected |
+| Tune | RPN 2 coarse tune: −12, −7, −5, 0, +5, +7, +12 semitones (middle = 0) | selected |
+| Master | SysEx device control 0x01: master volume | all |
+
+- **Top-left pad** switches the page between the melodic channel 1 (cyan) and the drum channel 10 (orange). The faders, Hold and Sostenuto then show and control that channel.
+- **Hold** (CC 64) and **Sostenuto** (CC 66) are on/off switches.
+- **PANIC** sends all-notes-off (CC 123) and all-sound-off (CC 120) on both channels, then re-sends the bank and program settings.
+- **Reset ctrls** sends reset-all-controllers (CC 121) on the selected channel.
+- **Left / Right** fine-tune the last fader you touched: CCs by ±4, bend and tune by ±1 semitone (tune range ±24).
+- Nothing is sent until you touch a control, so the synth keeps its own settings at power-up. The page starts at General MIDI defaults (volume 100, pan centre, expression 127, reverb 40, bend 2).
 
 ### Settings pages
 
@@ -135,9 +188,9 @@ Which of these sounds exist depends on the Bread & Butter's drum kit. The notes 
 - Note On / Note Off. Note Off is sent as Note On with velocity 0 so running status saves bandwidth on the 31,250 baud line.
 - Program Change, from the Sound page.
 - At power-up, after a 1.5 s pause so the synth can boot: bank select 0 + program on channel 1, and bank select `0x78` (drums) + program on channel 10.
-- CC 123 (all notes off) from the Panic button.
+- From the MIX page: CC 7, 10, 11, 12, 64, 66, 91, 120, 121, 123, RPN 0 and RPN 2 (CC 101/100/6/38), and master volume SysEx (`F0 7F 7F 04 01 00 vv F7`).
 
-This matches the Bread & Butter's MIDI implementation: 0x80/0x90 notes, 0xC0 program, 0xB0 CC 0x00 bank select (0x78 = drums) and CC 0x7B all notes off.
+All of these are in the Bread & Butter's MIDI implementation.
 
 ## Building
 
@@ -153,7 +206,7 @@ Copy `build/butter_knife.uf2` onto the program card.
 
 ## Ideas for later
 
-- Map more of the Bread & Butter's CCs (reverb level 0x5B, pan 0x0A, expression 0x0B) to the knobs or a settings page.
+- Per-step velocity, note length and micro-timing (Elektron "parameter locks").
 - Use separate MIDI channels for the sequencer and live playing, so a bass line and a lead can have different sounds.
 - Save patterns to flash.
 - A second MIDI output on Pulse Out 2 + CV Out 2, using a PIO UART.

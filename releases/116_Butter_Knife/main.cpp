@@ -38,6 +38,7 @@ EventQueue gEvents;
 // the mode or octave has changed since it was pressed.
 enum PadSource : uint8_t {
     SRC_NONE = 0, SRC_LIVE, SRC_LIVEQ, SRC_DRUM, SRC_AUDITION,
+    SRC_STEP,       // a SEQ or DRUM step pad (condition editing while held)
 };
 
 class ButterKnife : public ComputerCard
@@ -60,10 +61,26 @@ public:
         gS.drumSteps[1] = 0x10101010;            // snare on 2 and 4
         gS.drumSteps[2] = 0x55555555;            // closed hat on 8ths
         gS.drumAccent[2] = 0x11111111;
+        for (int l = 0; l < NUM_LANES; l++) gS.laneNote[l] = kDefaultDrumNotes[l];
+
+        // MIX page starting values: General MIDI defaults. Nothing is sent
+        // until a fader is touched, so the synth keeps its own settings.
+        for (int t = 0; t < 2; t++) {
+            gS.mix[t].vol  = 100;
+            gS.mix[t].pan  = 64;
+            gS.mix[t].expr = 127;
+            gS.mix[t].rev  = 40;
+            gS.mix[t].bend = 2;
+            gS.mix[t].tune = 0;
+        }
+        gS.revDecay  = 64;
+        gS.masterVol = 127;
 
         memset(padSrc, 0, sizeof(padSrc));
         memset(padNote, 0, sizeof(padNote));
         memset(padCh, 0, sizeof(padCh));
+        memset(padStep, 0, sizeof(padStep));
+        memset(padFlags, 0, sizeof(padFlags));
         memset(qVel, 0, sizeof(qVel));
         ClearMask(seqMel); ClearMask(liveMel);
         ClearMask(qPendingOn); ClearMask(qPendingOff); ClearMask(qSounding);
@@ -306,11 +323,45 @@ private:
             int l = __builtin_ctz(m);
             m &= (uint16_t)(m - 1);
             if (!((drumPadHeld >> l) & 1u))
-                NoteOff(DRUM_CHANNEL, kDrumNotes[l]);
+                NoteOff(DRUM_CHANNEL, gS.laneNote[l]);
         }
         drumSeqSounding = 0;
         gS.drumFlash = drumPadHeld;
         drumGateLeft = 0;
+    }
+
+    // ── Trig conditions ──────────────────────────────────────────────
+    static const int MEL_TRACK = NUM_LANES;   // PRE state: 16 drum lanes + melodic
+    uint32_t loopCount = 0;                   // loops since Play (0 = first)
+    bool     preResult[NUM_LANES + 1] = {};
+    uint32_t rng = 0x2545F491;
+
+    uint32_t Random()
+    {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    }
+
+    bool EvalCond(uint8_t idx, int track)
+    {
+        if (idx == 0 || idx >= NUM_CONDS) return true;   // always
+        const TrigCond& c = kConds[idx];
+        bool r;
+        switch (c.type) {
+            case COND_PROB:   r = (int)(Random() % 100u) < c.a;              break;
+            case COND_RATIO:  r = (loopCount % c.b) + 1 == c.a;              break;
+            case COND_FILL:   r = gS.fillHeld;                               break;
+            case COND_NFILL:  r = !gS.fillHeld;                              break;
+            case COND_FIRST:  r = loopCount == 0;                            break;
+            case COND_NFIRST: r = loopCount != 0;                            break;
+            case COND_PRE:    return preResult[track];
+            case COND_NPRE:   return !preResult[track];
+            default:          r = true;                                      break;
+        }
+        preResult[track] = r;   // PRE / !PRE read this, but don't change it
+        return r;
     }
 
     void Tick()
@@ -318,15 +369,20 @@ private:
         sinceTick = 0;
 
         if (gS.playing) {
-            gS.step = (uint8_t)NextStep();
+            int next = NextStep();
+            if (pendingReset)   loopCount = 0;     // (re)started: first loop
+            else if (next == 0) loopCount++;
+            gS.step = (uint8_t)next;
             pendingReset = false;
             const int s = gS.step;
 
             // Melodic step.
             SeqMelOff();
             uint8_t vel = gS.seqVel[s];
+            bool hasNotes = gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3];
+            bool melPlays = hasNotes && EvalCond(gS.seqCond[s], MEL_TRACK);
             for (int w = 0; w < 4; w++) {
-                uint32_t m = gS.seqNotes[s][w] & ~melSuppress[w];
+                uint32_t m = melPlays ? (gS.seqNotes[s][w] & ~melSuppress[w]) : 0;
                 melSuppress[w] = 0;
                 seqMel[w] = m;
                 while (m) {
@@ -346,8 +402,9 @@ private:
                 if (!((gS.drumSteps[l] >> s) & 1u)) continue;
                 if ((gS.drumMute >> l) & 1u) continue;
                 if ((drumSuppress >> l) & 1u) continue;
+                if (!EvalCond(gS.drumCond[l][s], l)) continue;
                 bool acc = (gS.drumAccent[l] >> s) & 1u;
-                NoteOn(DRUM_CHANNEL, kDrumNotes[l], acc ? 127 : drumVel);
+                NoteOn(DRUM_CHANNEL, gS.laneNote[l], acc ? 127 : drumVel);
                 hits |= (uint16_t)(1u << l);
             }
             drumSuppress = 0;
@@ -438,6 +495,8 @@ private:
             Set(melSuppress, note);
         }
         if (s >= MAX_STEPS) return;
+        if (!(gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3]))
+            gS.seqCond[s] = 0;
         gS.seqNotes[s][note >> 5] |= 1u << (note & 31);
         gS.seqVel[s] = vel;
     }
@@ -450,6 +509,7 @@ private:
             s = NextStep();
             drumSuppress |= (uint16_t)(1u << lane);
         }
+        if (!((gS.drumSteps[lane] >> s) & 1u)) gS.drumCond[lane][s] = 0;
         gS.drumSteps[lane] |= 1u << s;
         if (vel >= 110) gS.drumAccent[lane] |= 1u << s;
         else            gS.drumAccent[lane] &= ~(1u << s);
@@ -459,6 +519,17 @@ private:
     uint8_t padSrc[100];
     uint8_t padNote[100];
     uint8_t padCh[100];
+    uint8_t padStep[100];     // SRC_STEP: which step the pad is
+    uint8_t padFlags[100];    // SRC_STEP: PF_* below
+    uint8_t heldStepPad = 0;  // most recent held step pad (0 = none)
+    uint8_t heldDrumPad = 0;  // most recent held drum instrument pad (0 = none)
+
+    enum : uint8_t {
+        PF_REMOVE = 1,   // the pad was pressed on an existing trig: remove it on release...
+        PF_EDITED = 2,   // ...unless its condition was changed while held
+        PF_DRUM   = 4,   // drum step (else melodic)
+        PF_AUDITION = 8, // a note is sounding while the pad is held
+    };
     bool    clearUsed = false;
 
     void HandleEvent(uint32_t ev)
@@ -473,6 +544,7 @@ private:
         } else if (type == EV_DISCONNECT) {
             for (int i = 0; i < 100; i++) if (padSrc[i]) PadRelease((uint8_t)i);
             gS.clearHeld = 0;
+            gS.fillHeld = 0;
         }
     }
 
@@ -494,16 +566,20 @@ private:
             case SRC_DRUM:
                 drumPadHeld &= (uint16_t)~(1u << note);
                 if (!((drumSeqSounding >> note) & 1u)) {
-                    NoteOff(DRUM_CHANNEL, kDrumNotes[note]);
+                    NoteOff(DRUM_CHANNEL, gS.laneNote[note]);
                     gS.drumFlash &= (uint16_t)~(1u << note);
                 }
                 break;
             case SRC_AUDITION:
                 NoteOff(padCh[pad], note);
                 break;
+            case SRC_STEP:
+                StepRelease(pad);
+                break;
             default:
                 break;
         }
+        if (pad == heldDrumPad) heldDrumPad = 0;
         padSrc[pad] = SRC_NONE;
         UpdateSounding();
     }
@@ -514,7 +590,19 @@ private:
         int r = pad / 10 - 1, c = pad % 10 - 1;
         if (gS.clearHeld) clearUsed = true;
 
+        // While a step is held, its condition picker covers half the grid.
+        if (gS.page == PAGE_NONE && gS.holdActive) {
+            bool inPicker = gS.holdPickerLow ? (r < 4) : (r >= 4);
+            if (inPicker) {
+                int row = gS.holdPickerLow ? (3 - r) : (7 - r);   // 0 = top row of picker
+                int idx = row * 8 + c;
+                if (idx < NUM_CONDS) SetHeldCond(idx);
+                return;
+            }
+        }
+
         switch (gS.page) {
+            case PAGE_MIX:    MixPad(r, c);         return;
             case PAGE_SOUND:  SoundPad(pad, r, c);  return;
             case PAGE_LENGTH: LengthPad(r, c);      return;
             case PAGE_SCALE:  ScalePad(r, c);       return;
@@ -543,18 +631,90 @@ private:
         int s = gS.seqPage * 8 + c;
         if (gS.clearHeld) {           // Clear + pad: empty that step
             for (int w = 0; w < 4; w++) gS.seqNotes[s][w] = 0;
+            gS.seqCond[s] = 0;
             return;
         }
         int note = DegreeToNote(gS.seqRowOffset + r, gS.scale, gS.root);
         if (note < 0 || note > 127) return;
         bool wasEmpty = !(gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3]);
         uint32_t bit = 1u << (note & 31);
+        uint8_t flags = 0;
         if (gS.seqNotes[s][note >> 5] & bit) {
-            gS.seqNotes[s][note >> 5] &= ~bit;
+            flags = PF_REMOVE;            // removed on release, unless edited
         } else {
             gS.seqNotes[s][note >> 5] |= bit;
-            if (wasEmpty) gS.seqVel[s] = 100;
-            if (!gS.playing) Audition(pad, MEL_CHANNEL, (uint8_t)note);
+            if (wasEmpty) {
+                gS.seqVel[s] = 100;
+                gS.seqCond[s] = 0;
+            }
+            if (!gS.playing) {
+                NoteOn(MEL_CHANNEL, (uint8_t)note, 100);   // audition
+                flags |= PF_AUDITION;
+            }
+        }
+        HoldStep(pad, (uint8_t)s, (uint8_t)note, flags, r >= 4);
+    }
+
+    // A step pad goes down: show its condition picker until it's released.
+    void HoldStep(uint8_t pad, uint8_t step, uint8_t noteOrLane, uint8_t flags, bool pickerLow)
+    {
+        padSrc[pad]   = SRC_STEP;
+        padStep[pad]  = step;
+        padNote[pad]  = noteOrLane;
+        padFlags[pad] = flags;
+        heldStepPad   = pad;
+        gS.holdPickerLow = pickerLow;
+        gS.holdCond   = HeldCondRef();
+        gS.holdActive = 1;
+    }
+
+    uint8_t HeldCondRef()
+    {
+        uint8_t p = heldStepPad;
+        if (padFlags[p] & PF_DRUM) return gS.drumCond[padNote[p]][padStep[p]];
+        return gS.seqCond[padStep[p]];
+    }
+
+    void SetHeldCond(int idx)
+    {
+        if (idx < 0) idx = 0;
+        if (idx >= NUM_CONDS) idx = NUM_CONDS - 1;
+        uint8_t p = heldStepPad;
+        if (padFlags[p] & PF_DRUM) gS.drumCond[padNote[p]][padStep[p]] = (uint8_t)idx;
+        else                       gS.seqCond[padStep[p]] = (uint8_t)idx;
+        padFlags[p] |= PF_EDITED;
+        gS.holdCond = (uint8_t)idx;
+    }
+
+    void StepRelease(uint8_t pad)
+    {
+        uint8_t f = padFlags[pad];
+        int s = padStep[pad];
+        if (f & PF_DRUM) {
+            int lane = padNote[pad];
+            if ((f & PF_REMOVE) && !(f & PF_EDITED)) {
+                gS.drumSteps[lane]  &= ~(1u << s);
+                gS.drumAccent[lane] &= ~(1u << s);
+                gS.drumCond[lane][s] = 0;
+            }
+        } else {
+            int note = padNote[pad];
+            if (f & PF_AUDITION) NoteOff(MEL_CHANNEL, (uint8_t)note);
+            if ((f & PF_REMOVE) && !(f & PF_EDITED)) {
+                gS.seqNotes[s][note >> 5] &= ~(1u << (note & 31));
+                if (!(gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3]))
+                    gS.seqCond[s] = 0;
+            }
+        }
+        padFlags[pad] = 0;
+        if (pad == heldStepPad) {
+            // Fall back to another step pad that's still held, if any.
+            heldStepPad = 0;
+            for (int i = 11; i <= 88; i++) {
+                if (i != pad && padSrc[i] == SRC_STEP) { heldStepPad = (uint8_t)i; break; }
+            }
+            if (heldStepPad) gS.holdCond = HeldCondRef();
+            else             gS.holdActive = 0;
         }
     }
 
@@ -596,12 +756,14 @@ private:
             int s = gS.drumPage * 16 + i;
             uint32_t bit = 1u << s;
             if (r >= 6) {
+                uint8_t flags = PF_DRUM;
                 if (gS.drumSteps[lane] & bit) {
-                    gS.drumSteps[lane]  &= ~bit;
-                    gS.drumAccent[lane] &= ~bit;
+                    flags |= PF_REMOVE;   // removed on release, unless edited
                 } else {
                     gS.drumSteps[lane] |= bit;
+                    gS.drumCond[lane][s] = 0;
                 }
+                HoldStep(pad, (uint8_t)s, (uint8_t)lane, flags, true);
             } else {
                 gS.drumAccent[lane] ^= bit;
                 if (gS.drumAccent[lane] & bit) gS.drumSteps[lane] |= bit;
@@ -612,16 +774,16 @@ private:
             int l = r * 4 + c;
             gS.drumLane = (uint8_t)l;
             if (gS.clearHeld) {          // Clear + pad: empty that lane
-                gS.drumSteps[l] = 0;
-                gS.drumAccent[l] = 0;
+                ClearLane(l);
                 return;
             }
-            NoteOn(DRUM_CHANNEL, kDrumNotes[l], vel);
+            NoteOn(DRUM_CHANNEL, gS.laneNote[l], vel);
             drumPadHeld |= (uint16_t)(1u << l);
             gS.drumFlash |= (uint16_t)(1u << l);
             if (l == 0) kickTrigLeft = TRIG_SAMPLES;
             padSrc[pad]  = SRC_DRUM;
             padNote[pad] = (uint8_t)l;
+            heldDrumPad  = pad;
             RecordDrum(l, vel);
         } else {
             gS.drumMute ^= (uint16_t)(1u << (r * 4 + (c - 4)));
@@ -680,16 +842,20 @@ private:
         }
         for (int l = 0; l < NUM_LANES; l++) {
             if (((drumSeqSounding | drumPadHeld) >> l) & 1u)
-                NoteOff(DRUM_CHANNEL, kDrumNotes[l]);
+                NoteOff(DRUM_CHANNEL, gS.laneNote[l]);
         }
         CC(MEL_CHANNEL, 123, 0);     // all notes off
         CC(DRUM_CHANNEL, 123, 0);
+        CC(MEL_CHANNEL, 120, 0);     // all sound off
+        CC(DRUM_CHANNEL, 120, 0);
         ClearMask(seqMel); ClearMask(liveMel);
         ClearMask(qPendingOn); ClearMask(qPendingOff); ClearMask(qSounding);
         drumSeqSounding = drumPadHeld = 0;
         gS.drumFlash = 0;
         melGateLeft = drumGateLeft = 0;
-        memset(padSrc, 0, sizeof(padSrc));
+        // Keep held step pads (so their release still works); forget the rest.
+        for (int i = 0; i < 100; i++) if (padSrc[i] != SRC_STEP) padSrc[i] = SRC_NONE;
+        heldDrumPad = 0;
         UpdateSounding();
         SendSynthInit();
     }
@@ -711,6 +877,10 @@ private:
             }
             return;
         }
+        if (cc == 29) {                       // Fill (momentary)
+            gS.fillHeld = press;
+            return;
+        }
         if (!press) return;
 
         const bool grid = gS.page == PAGE_NONE;
@@ -718,12 +888,14 @@ private:
             case 91: Scroll(+1); break;                  // Up
             case 92: Scroll(-1); break;                  // Down
             case 93:                                     // Left
-                if (gS.page == PAGE_SOUND) gS.soundBank = 0;
+                if (gS.page == PAGE_MIX) MixNudge(-1);
+                else if (gS.page == PAGE_SOUND) gS.soundBank = 0;
                 else if (grid && gS.mode == MODE_SEQ && gS.seqPage > 0) gS.seqPage--;
                 else if (grid && gS.mode == MODE_DRUM) gS.drumPage = 0;
                 break;
             case 94:                                     // Right
-                if (gS.page == PAGE_SOUND) gS.soundBank = 1;
+                if (gS.page == PAGE_MIX) MixNudge(+1);
+                else if (gS.page == PAGE_SOUND) gS.soundBank = 1;
                 else if (grid && gS.mode == MODE_SEQ && gS.seqPage < (gS.length - 1) / 8) gS.seqPage++;
                 else if (grid && gS.mode == MODE_DRUM && gS.length > 16) gS.drumPage = 1;
                 break;
@@ -738,7 +910,7 @@ private:
             case 59: TogglePage(PAGE_SOUND);  break;
             case 49: TogglePage(PAGE_LENGTH); break;
             case 39: TogglePage(PAGE_SCALE);  break;
-            case 19: Panic(); break;
+            case 19: TogglePage(PAGE_MIX); break;
             default: break;
         }
     }
@@ -746,6 +918,14 @@ private:
     void Scroll(int dir)
     {
         if (gS.page != PAGE_NONE) return;
+        if (heldDrumPad && padSrc[heldDrumPad] == SRC_DRUM) {
+            ChangeLaneNote(padNote[heldDrumPad], dir);
+            return;
+        }
+        if (gS.holdActive && heldStepPad) {
+            SetHeldCond(gS.holdCond + dir);
+            return;
+        }
         if (gS.mode == MODE_SEQ) {
             int n = kScales[gS.scale].n;
             int stepRows = n <= 8 ? n : 6;          // an octave, or half of chromatic
@@ -763,12 +943,129 @@ private:
     void ClearCurrent()
     {
         if (gS.mode == MODE_DRUM) {
-            gS.drumSteps[gS.drumLane] = 0;
-            gS.drumAccent[gS.drumLane] = 0;
+            ClearLane(gS.drumLane);
         } else {
-            for (int s = 0; s < MAX_STEPS; s++)
+            for (int s = 0; s < MAX_STEPS; s++) {
                 for (int w = 0; w < 4; w++) gS.seqNotes[s][w] = 0;
+                gS.seqCond[s] = 0;
+            }
         }
+    }
+
+    // Hold a drum pad + Up/Down: change the note that lane plays.
+    void ChangeLaneNote(int lane, int dir)
+    {
+        int oldNote = gS.laneNote[lane];
+        int n = oldNote + dir;
+        if (n < 0 || n > 127) return;
+        NoteOff(DRUM_CHANNEL, (uint8_t)oldNote);
+        drumSeqSounding &= (uint16_t)~(1u << lane);
+        gS.laneNote[lane] = (uint8_t)n;
+        NoteOn(DRUM_CHANNEL, (uint8_t)n, 100);   // hear it; the pad release ends it
+    }
+
+    // ── MIX page ─────────────────────────────────────────────────────
+    // Top row: [target ch1/ch10] [Hold] [Sostenuto] [Panic] [Reset ctrls]
+    // Rows 1-7: eight 7-step faders, see MixParam in shared.h.
+    void MixPad(int r, int c)
+    {
+        const int t = gS.mixTarget;
+        const uint8_t ch = t ? DRUM_CHANNEL : MEL_CHANNEL;
+        volatile ChanMix& m = gS.mix[t];
+        if (r == 7) {
+            switch (c) {
+                case 0: gS.mixTarget ^= 1; break;
+                case 1: m.hold ^= 1; CC(ch, 64, m.hold ? 127 : 0); break;
+                case 2: m.sost ^= 1; CC(ch, 66, m.sost ? 127 : 0); break;
+                case 3: Panic(); break;
+                case 4: ResetControllers(t); break;
+                default: break;
+            }
+            return;
+        }
+        gS.mixLast = (uint8_t)c;
+        SetMix(c, kMixLevels[c][r]);
+    }
+
+    void MixNudge(int dir)
+    {
+        int p = gS.mixLast;
+        int step = (p == MIX_BEND || p == MIX_TUNE) ? 1 : 4;
+        SetMix(p, GetMix(p) + dir * step);
+    }
+
+    int GetMix(int p)
+    {
+        volatile ChanMix& m = gS.mix[gS.mixTarget];
+        switch (p) {
+            case MIX_VOLUME:     return m.vol;
+            case MIX_PAN:        return m.pan;
+            case MIX_EXPRESSION: return m.expr;
+            case MIX_REVERB:     return m.rev;
+            case MIX_DECAY:      return gS.revDecay;
+            case MIX_BEND:       return m.bend;
+            case MIX_TUNE:       return m.tune;
+            default:             return gS.masterVol;
+        }
+    }
+
+    void SetMix(int p, int v)
+    {
+        const int t = gS.mixTarget;
+        const uint8_t ch = t ? DRUM_CHANNEL : MEL_CHANNEL;
+        volatile ChanMix& m = gS.mix[t];
+        if (p == MIX_BEND)      v = v < 0 ? 0 : (v > 24 ? 24 : v);
+        else if (p == MIX_TUNE) v = v < -24 ? -24 : (v > 24 ? 24 : v);
+        else                    v = v < 0 ? 0 : (v > 127 ? 127 : v);
+        switch (p) {
+            case MIX_VOLUME:     m.vol  = (uint8_t)v; CC(ch, 7, (uint8_t)v);  break;
+            case MIX_PAN:        m.pan  = (uint8_t)v; CC(ch, 10, (uint8_t)v); break;
+            case MIX_EXPRESSION: m.expr = (uint8_t)v; CC(ch, 11, (uint8_t)v); break;
+            case MIX_REVERB:     m.rev  = (uint8_t)v; CC(ch, 91, (uint8_t)v); break;
+            case MIX_DECAY:      gS.revDecay = (uint8_t)v; CC(MEL_CHANNEL, 12, (uint8_t)v); break;
+            case MIX_BEND:       m.bend = (uint8_t)v; Rpn(ch, 0, (uint8_t)v);  break;
+            case MIX_TUNE:       m.tune = (int8_t)v;  Rpn(ch, 2, (uint8_t)(64 + v)); break;
+            default:             gS.masterVol = (uint8_t)v; MasterVolume((uint8_t)v); break;
+        }
+    }
+
+    // Registered parameter: select with CC 101/100, set with data entry
+    // CC 6 (+ CC 38 = 0), then deselect so stray data entry does nothing.
+    void Rpn(uint8_t ch, uint8_t param, uint8_t value)
+    {
+        CC(ch, 101, 0);
+        CC(ch, 100, param);
+        CC(ch, 6, value);
+        CC(ch, 38, 0);
+        CC(ch, 101, 127);
+        CC(ch, 100, 127);
+    }
+
+    // Universal real-time SysEx, device control 0x01: master volume.
+    void MasterVolume(uint8_t v)
+    {
+        static const uint8_t head[] = {0xF0, 0x7F, 0x7F, 0x04, 0x01};
+        for (uint8_t b : head) TxByte(b);
+        TxByte(0x00);          // LSB
+        TxByte(v & 0x7F);      // MSB
+        TxByte(0xF7);
+        runningStatus = 0;     // SysEx cancels running status
+    }
+
+    void ResetControllers(int t)
+    {
+        CC(t ? DRUM_CHANNEL : MEL_CHANNEL, 121, 0);
+        // Mirror what "reset all controllers" does on the synth.
+        gS.mix[t].expr = 127;
+        gS.mix[t].hold = 0;
+        gS.mix[t].sost = 0;
+    }
+
+    void ClearLane(int l)
+    {
+        gS.drumSteps[l] = 0;
+        gS.drumAccent[l] = 0;
+        for (int s = 0; s < MAX_STEPS; s++) gS.drumCond[l][s] = 0;
     }
 };
 

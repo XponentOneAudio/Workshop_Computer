@@ -326,7 +326,10 @@ static void RenderSeq(void)
             if (note < 0 || note > 127) {
                 col = C_OFF;
             } else if (MaskTest(gS.seqNotes[s], note)) {
-                col = !inLen ? C_RED_DIM : (s == cur ? C_WHITE : C_CYAN);
+                col = !inLen ? C_RED_DIM
+                    : s == cur ? C_WHITE
+                    : gS.seqCond[s] ? C_PURPLE      // has a trig condition
+                    : C_CYAN;
             } else if (s == cur) {
                 col = C_GREY;
             } else if (inLen && ((note - root) % 12 + 12) % 12 == 0) {
@@ -377,7 +380,8 @@ static void RenderDrums(void)
         uint8_t col;
         if (!inLen)        col = on ? C_RED_DIM : C_OFF;
         else if (s == cur) col = on ? C_WHITE : C_GREY;
-        else               col = on ? C_ORANGE : C_DIM;
+        else if (on)       col = gS.drumCond[lane][s] ? C_PINK : C_ORANGE;
+        else               col = C_DIM;
         SetPad(r, c, col);
 
         uint8_t acol;
@@ -454,6 +458,80 @@ static void RenderScalePage(void)
             SetPad(1, c, black[c] == gS.root ? C_BLUE : C_DIM);
 }
 
+// Condition picker: four rows over the half of the grid the held pad isn't in.
+//   row 1: 100 88 75 63 50 38 25 13 %         (green → red)
+//   row 2: 1:2 2:2 1:3 2:3 3:3 1:4 2:4 3:4     (purple)
+//   row 3: 4:4 1:8 4:8 8:8 FILL !FILL 1ST !1ST (purple, blue, cyan)
+//   row 4: PRE !PRE                            (magenta)
+static uint8_t CondColour(int idx)
+{
+    static const uint8_t prob[8] = {C_GREEN, 17, C_YELLOW, 12, C_ORANGE, 8, C_RED, 4};
+    const TrigCond& c = kConds[idx];
+    switch (c.type) {
+        case COND_PROB:   return prob[idx & 7];
+        case COND_RATIO:  return C_PURPLE_DIM;
+        case COND_FILL:   return C_BLUE;
+        case COND_NFILL:  return C_BLUE_DIM;
+        case COND_FIRST:  return C_CYAN;
+        case COND_NFIRST: return C_CYAN_DIM;
+        case COND_PRE:    return C_MAGENTA;
+        default:          return C_MAGENTA_DIM;
+    }
+}
+
+static void RenderCondPicker(void)
+{
+    int top = gS.holdPickerLow ? 3 : 7;
+    for (int row = 0; row < 4; row++) {
+        for (int c = 0; c < 8; c++) {
+            int idx = row * 8 + c;
+            uint8_t col = C_OFF;
+            if (idx < NUM_CONDS)
+                col = (idx == gS.holdCond) ? (uint8_t)C_WHITE : CondColour(idx);
+            SetPad(top - row, c, col);
+        }
+    }
+}
+
+static int NearestLevel(int p, int v)
+{
+    int best = 0, bestDist = 1000;
+    for (int i = 0; i < 7; i++) {
+        int d = kMixLevels[p][i] - v;
+        if (d < 0) d = -d;
+        if (d < bestDist) { bestDist = d; best = i; }
+    }
+    return best;
+}
+
+static void RenderMixPage(void)
+{
+    static const uint8_t bright[MIX_NUM] = {C_GREEN, C_CYAN, C_YELLOW, C_BLUE, C_PURPLE, C_ORANGE, C_PINK, C_WHITE};
+    static const uint8_t dim[MIX_NUM]    = {C_GREEN_DIM, C_CYAN_DIM, C_YELLOW_DIM, C_BLUE_DIM, C_PURPLE_DIM, C_ORANGE_DIM, C_PINK_DIM, C_DIM};
+    const int t = gS.mixTarget;
+    const volatile ChanMix& m = gS.mix[t];
+    const int values[MIX_NUM] = {m.vol, m.pan, m.expr, m.rev, gS.revDecay, m.bend, m.tune, gS.masterVol};
+
+    for (int p = 0; p < MIX_NUM; p++) {
+        int lvl = NearestLevel(p, values[p]);
+        bool bipolar = (p == MIX_PAN || p == MIX_TUNE);
+        for (int r = 0; r < 7; r++) {
+            bool lit = bipolar ? ((r >= 3 && r <= lvl) || (r <= 3 && r >= lvl)) : (r <= lvl);
+            uint8_t col = C_OFF;
+            if (r == lvl)  col = bright[p];
+            else if (lit)  col = dim[p];
+            SetPad(r, p, col);
+        }
+    }
+    // Top row: target channel, Hold, Sostenuto, Panic, Reset controllers.
+    SetPad(7, 0, t ? C_ORANGE : C_CYAN);
+    SetPad(7, 1, m.hold ? C_GREEN : C_GREEN_DIM);
+    SetPad(7, 2, m.sost ? C_GREEN : C_GREEN_DIM);
+    SetPad(7, 3, C_RED);
+    SetPad(7, 4, C_YELLOW_DIM);
+    for (int c = 5; c < 8; c++) SetPad(7, c, C_OFF);
+}
+
 static void Render(void)
 {
     memset(s_want, 0, sizeof(s_want));
@@ -462,6 +540,7 @@ static void Render(void)
         case PAGE_SOUND:  RenderSoundPage();  break;
         case PAGE_LENGTH: RenderLengthPage(); break;
         case PAGE_SCALE:  RenderScalePage();  break;
+        case PAGE_MIX:    RenderMixPage();    break;
         default:
             switch (gS.mode) {
                 case MODE_SEQ:   RenderSeq();             break;
@@ -469,12 +548,13 @@ static void Render(void)
                 case MODE_LIVEQ: RenderKeyboard(true);    break;
                 default:         RenderDrums();           break;
             }
+            if (gS.holdActive) RenderCondPicker();
     }
 
     // Top row: arrows + mode buttons.
-    bool arrowsUD = gS.page == PAGE_NONE && gS.mode != MODE_DRUM;
+    bool arrowsUD = gS.page == PAGE_NONE && (gS.mode != MODE_DRUM || gS.holdActive);
     bool arrowsLR = (gS.page == PAGE_NONE && (gS.mode == MODE_SEQ || gS.mode == MODE_DRUM))
-                    || gS.page == PAGE_SOUND;
+                    || gS.page == PAGE_SOUND || gS.page == PAGE_MIX;
     s_want[91] = arrowsUD ? C_DIM : C_OFF;
     s_want[92] = arrowsUD ? C_DIM : C_OFF;
     s_want[93] = arrowsLR ? C_DIM : C_OFF;
@@ -494,8 +574,8 @@ static void Render(void)
     s_want[59] = gS.page == PAGE_SOUND  ? C_PINK   : C_PINK_DIM;     // Sound
     s_want[49] = gS.page == PAGE_LENGTH ? C_GREEN  : C_GREEN_DIM;    // Length
     s_want[39] = gS.page == PAGE_SCALE  ? C_PURPLE : C_PURPLE_DIM;   // Scale
-    s_want[29] = C_OFF;
-    s_want[19] = C_MAGENTA_DIM;                                      // Panic
+    s_want[29] = gS.fillHeld ? C_BLUE : C_BLUE_DIM;                  // Fill
+    s_want[19] = gS.page == PAGE_MIX ? C_YELLOW : C_YELLOW_DIM;      // Mix
 }
 
 static void SendLedChanges(void)
