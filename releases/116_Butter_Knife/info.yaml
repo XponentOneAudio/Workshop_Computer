@@ -15,15 +15,17 @@ tags:
   - launchpad
   - usb-host
   - probability
+  - parameter-locks
 
 summary: |
   Turns a Novation Launchpad X (or Mini MK3), plugged into the USB-C port, into a polyphonic melodic
   step sequencer, a live keyboard (immediate or quantised to the step grid) and a 16-lane drum
   sequencer. The result is sent as **TRS MIDI** from Pulse Out 1 (tip) and CV Out 1 (ring, +5 V)
   using a stereo-to-dual-mono cable, for synths such as the Sebsongs Modular Bread & Butter.
-  Melodic notes go out on channel 1 and drums on channel 10. Every step can have an Elektron-style
-  trig condition (probability, A:B loop ratios, Fill, First, PRE), and a MIX page sends volume, pan,
-  expression, reverb, bend range, tuning, master volume, hold and sostenuto.
+  Melodic notes go out on channel 1 and drums on channel 10. Every step has Elektron-style parameter
+  locks: trig condition (probability, A:B loop ratios, Fill, First, PRE), velocity, note length,
+  micro-timing and retrig (chance, number of hits, rate). A MIX page sends volume, pan, expression,
+  reverb, bend range, tuning, master volume, hold and sostenuto.
 
 uf2:
   - path: butter_knife.uf2

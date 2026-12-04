@@ -62,6 +62,10 @@ public:
         gS.drumSteps[2] = 0x55555555;            // closed hat on 8ths
         gS.drumAccent[2] = 0x11111111;
         for (int l = 0; l < NUM_LANES; l++) gS.laneNote[l] = kDefaultDrumNotes[l];
+        for (int st = 0; st < MAX_STEPS; st++) {
+            LockReset(gS.seqLock[st]);
+            for (int l = 0; l < NUM_LANES; l++) LockReset(gS.drumLock[l][st]);
+        }
 
         // MIX page starting values: General MIDI defaults. Nothing is sent
         // until a fader is touched, so the synth keeps its own settings.
@@ -100,8 +104,9 @@ protected:
             gEvents.tail = (tail + 1) & (EVENT_QUEUE_SIZE - 1);
             HandleEvent(ev);
         }
+        nowSamples++;
         RunClock();
-        RunGates();
+        RunEvents();
         UpdateOutputs();
         PumpUart();
 
@@ -211,7 +216,6 @@ private:
     int32_t  sinceTick = 0;
     int32_t  sinceExtEdge = EXT_CLOCK_TIMEOUT;
     bool     pendingReset = true;
-    int32_t  melGateLeft = 0, drumGateLeft = 0;
     uint16_t drumSeqSounding = 0;     // lanes the sequencer is holding
     uint16_t drumPadHeld = 0;         // lanes held from drum pads
     uint16_t drumSuppress = 0;
@@ -287,8 +291,7 @@ private:
     {
         if (!gS.playing) return;
         gS.playing = 0;
-        SeqMelOff();
-        SeqDrumOff();
+        SeqAllOff();
     }
 
     int NextStep() const
@@ -296,6 +299,131 @@ private:
         if (pendingReset) return 0;
         int s = gS.step + 1;
         return s >= gS.length ? 0 : s;
+    }
+
+    // ── Sequencer voices ─────────────────────────────────────────────
+    // Sequenced notes are not played directly from Tick(). Tick() works out
+    // which trigs play and queues them as timed events, so each trig can
+    // have its own micro-timing, length and retrigs. RunEvents() fires
+    // events when their sample time arrives.
+    enum : uint8_t { SE_MEL_ON, SE_MEL_OFF, SE_DRUM_ON, SE_DRUM_OFF };
+
+    struct SeqEvent {
+        uint32_t time;       // sample clock
+        uint32_t len;        // ON: note length in samples
+        uint32_t interval;   // ON: retrig spacing in samples
+        uint16_t gen;        // OFF: only acts if the voice wasn't retriggered
+        uint8_t  type, idx;  // idx = MIDI note (melodic) or lane (drums)
+        uint8_t  vel, remaining;   // remaining = retrigs still to come
+    };
+
+    static const int MAX_SEQ_EVENTS = 192;
+    SeqEvent evPool[MAX_SEQ_EVENTS];
+    int      evCount = 0;
+    uint32_t nowSamples = 0;
+    uint32_t nextDue = 0;
+    uint16_t melGen[128] = {};
+    uint16_t drumGen[NUM_LANES] = {};
+
+    void AddEvent(uint8_t type, uint8_t idx, uint8_t vel, uint32_t time,
+                  uint32_t len, uint32_t interval, uint8_t remaining, uint16_t gen)
+    {
+        if (evCount >= MAX_SEQ_EVENTS) return;   // full: drop (never expected)
+        SeqEvent& e = evPool[evCount++];
+        e.time = time; e.len = len; e.interval = interval; e.gen = gen;
+        e.type = type; e.idx = idx; e.vel = vel; e.remaining = remaining;
+        if (evCount == 1 || (int32_t)(time - nextDue) < 0) nextDue = time;
+    }
+
+    void RunEvents()
+    {
+        if (evCount == 0 || (int32_t)(nowSamples - nextDue) < 0) return;
+        int i = 0;
+        while (i < evCount) {
+            if ((int32_t)(nowSamples - evPool[i].time) >= 0) {
+                SeqEvent e = evPool[i];
+                evPool[i] = evPool[--evCount];   // swap-remove, re-check slot i
+                FireEvent(e);
+            } else {
+                i++;
+            }
+        }
+        if (evCount) {
+            nextDue = evPool[0].time;
+            for (int k = 1; k < evCount; k++)
+                if ((int32_t)(evPool[k].time - nextDue) < 0) nextDue = evPool[k].time;
+        }
+    }
+
+    // Length of one note of a (possibly retriggered) trig.
+    static uint32_t NoteLen(const SeqEvent& e)
+    {
+        uint32_t len = e.len;
+        if (e.remaining) {                       // leave a gap before the retrig
+            uint32_t gap = e.interval * 3 / 4;
+            if (len > gap) len = gap;
+        }
+        return len ? len : 1;
+    }
+
+    void FireEvent(const SeqEvent& e)
+    {
+        switch (e.type) {
+            case SE_MEL_ON: {
+                int n = e.idx;
+                if (Test(seqMel, n) && !Test(liveMel, n) && !Test(qSounding, n))
+                    NoteOff(MEL_CHANNEL, (uint8_t)n);
+                NoteOn(MEL_CHANNEL, (uint8_t)n, e.vel);
+                Set(seqMel, n);
+                uint16_t g = ++melGen[n];
+                AddEvent(SE_MEL_OFF, (uint8_t)n, 0, nowSamples + NoteLen(e), 0, 0, 0, g);
+                if (e.remaining)
+                    AddEvent(SE_MEL_ON, (uint8_t)n, e.vel, nowSamples + e.interval,
+                             e.len, e.interval, (uint8_t)(e.remaining - 1), 0);
+                SetPitchCV(n);
+                UpdateSounding();
+                break;
+            }
+            case SE_MEL_OFF: {
+                int n = e.idx;
+                if (melGen[n] != e.gen || !Test(seqMel, n)) break;
+                Clr(seqMel, n);
+                // Don't cut a note the player is still holding.
+                if (!Test(liveMel, n) && !Test(qSounding, n))
+                    NoteOff(MEL_CHANNEL, (uint8_t)n);
+                UpdateSounding();
+                break;
+            }
+            case SE_DRUM_ON: {
+                int l = e.idx;
+                uint16_t bit = (uint16_t)(1u << l);
+                if (gS.drumMute & bit) break;    // muted mid-retrig
+                if ((drumSeqSounding & bit) && !(drumPadHeld & bit))
+                    NoteOff(DRUM_CHANNEL, gS.laneNote[l]);
+                NoteOn(DRUM_CHANNEL, gS.laneNote[l], e.vel);
+                drumSeqSounding |= bit;
+                gS.drumFlash |= bit;
+                if (l == 0) kickTrigLeft = TRIG_SAMPLES;
+                uint16_t g = ++drumGen[l];
+                AddEvent(SE_DRUM_OFF, (uint8_t)l, 0, nowSamples + NoteLen(e), 0, 0, 0, g);
+                if (e.remaining)
+                    AddEvent(SE_DRUM_ON, (uint8_t)l, e.vel, nowSamples + e.interval,
+                             e.len, e.interval, (uint8_t)(e.remaining - 1), 0);
+                break;
+            }
+            case SE_DRUM_OFF: {
+                int l = e.idx;
+                uint16_t bit = (uint16_t)(1u << l);
+                if (drumGen[l] != e.gen || !(drumSeqSounding & bit)) break;
+                drumSeqSounding &= (uint16_t)~bit;
+                if (!(drumPadHeld & bit)) {
+                    NoteOff(DRUM_CHANNEL, gS.laneNote[l]);
+                    gS.drumFlash &= (uint16_t)~bit;
+                }
+                break;
+            }
+            default: break;
+        }
     }
 
     void SeqMelOff()
@@ -306,13 +434,11 @@ private:
                 int b = __builtin_ctz(m);
                 m &= m - 1;
                 int note = w * 32 + b;
-                // Don't cut a note the player is still holding.
                 if (!Test(liveMel, note) && !Test(qSounding, note))
                     NoteOff(MEL_CHANNEL, (uint8_t)note);
             }
             seqMel[w] = 0;
         }
-        melGateLeft = 0;
         UpdateSounding();
     }
 
@@ -327,7 +453,14 @@ private:
         }
         drumSeqSounding = 0;
         gS.drumFlash = drumPadHeld;
-        drumGateLeft = 0;
+    }
+
+    // Stop everything the sequencer is playing or has queued.
+    void SeqAllOff()
+    {
+        evCount = 0;
+        SeqMelOff();
+        SeqDrumOff();
     }
 
     // ── Trig conditions ──────────────────────────────────────────────
@@ -344,18 +477,18 @@ private:
         return rng;
     }
 
-    bool EvalCond(uint8_t idx, int track)
+    bool EvalCond(uint8_t idx, int track, uint32_t loop)
     {
         if (idx == 0 || idx >= NUM_CONDS) return true;   // always
         const TrigCond& c = kConds[idx];
         bool r;
         switch (c.type) {
             case COND_PROB:   r = (int)(Random() % 100u) < c.a;              break;
-            case COND_RATIO:  r = (loopCount % c.b) + 1 == c.a;              break;
+            case COND_RATIO:  r = (loop % c.b) + 1 == c.a;                   break;
             case COND_FILL:   r = gS.fillHeld;                               break;
             case COND_NFILL:  r = !gS.fillHeld;                              break;
-            case COND_FIRST:  r = loopCount == 0;                            break;
-            case COND_NFIRST: r = loopCount != 0;                            break;
+            case COND_FIRST:  r = loop == 0;                                 break;
+            case COND_NFIRST: r = loop != 0;                                 break;
             case COND_PRE:    return preResult[track];
             case COND_NPRE:   return !preResult[track];
             default:          r = true;                                      break;
@@ -364,54 +497,106 @@ private:
         return r;
     }
 
+    // ── Scheduling a step ────────────────────────────────────────────
+    enum : uint8_t {
+        SCHED_ON_OR_LATE,   // trigs with micro-timing >= 0 (at this tick)
+        SCHED_EARLY,        // trigs with micro-timing < 0 (one tick ahead)
+        SCHED_ALL,          // first step after Play/reset: everything, now
+    };
+
+    bool MicroMatches(int micro, uint8_t which)
+    {
+        if (which == SCHED_ALL) return true;
+        return which == SCHED_EARLY ? micro < 0 : micro >= 0;
+    }
+
+    // Retrig: decide now whether this trig retriggers (its own chance).
+    void RetrigFor(const volatile StepLocks& L, uint8_t& remaining, uint32_t& interval)
+    {
+        remaining = 0;
+        interval = 0;
+        if (!L.rprob) return;
+        if ((int)(Random() % 100u) >= LockRetrigPercent(L.rprob)) return;
+        remaining = (uint8_t)(L.rnum + 1);   // rnum+2 triggers in total
+        interval = (uint32_t)period * 16u / kRetrigRates[L.rrate];
+        if (interval < 48) interval = 48;    // 1 ms floor
+    }
+
+    uint32_t LockLen(const volatile StepLocks& L, uint32_t dflt)
+    {
+        if (!L.len) return dflt;
+        return (uint32_t)period * kLenEighths[L.len] / 8u;
+    }
+
+    // base: samples from now to the step's grid position (0, or one step
+    // ahead for SCHED_EARLY).
+    void ScheduleStep(int s, uint32_t loop, int32_t base, uint8_t which)
+    {
+        const bool atStep = which != SCHED_EARLY;   // recording suppression applies
+
+        // Melodic: one set of locks for every note in the step.
+        const volatile StepLocks& M = gS.seqLock[s];
+        int micro = M.micro - MICRO_ZERO;
+        bool hasNotes = gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3];
+        if (hasNotes && MicroMatches(micro, which) && EvalCond(M.cond, MEL_TRACK, loop)) {
+            int32_t off = base + micro * period / 24;
+            if (off < 0) off = 0;
+            uint8_t vel = M.vel ? LockVelocity(M.vel) : gS.seqVel[s];
+            uint32_t len = LockLen(M, (uint32_t)((period * gateNum) >> 12));
+            uint8_t rem; uint32_t iv;
+            RetrigFor(M, rem, iv);
+            for (int w = 0; w < 4; w++) {
+                uint32_t m = gS.seqNotes[s][w] & (atStep ? ~melSuppress[w] : 0xFFFFFFFFu);
+                while (m) {
+                    int b = __builtin_ctz(m);
+                    m &= m - 1;
+                    AddEvent(SE_MEL_ON, (uint8_t)(w * 32 + b), vel, nowSamples + (uint32_t)off, len, iv, rem, 0);
+                }
+            }
+        }
+        if (atStep) ClearMask(melSuppress);
+
+        // Drums: each lane has its own locks.
+        const uint32_t drumLen = (uint32_t)(period / 2 < 2400 ? period / 2 : 2400);
+        for (int l = 0; l < NUM_LANES; l++) {
+            if (!((gS.drumSteps[l] >> s) & 1u)) continue;
+            if ((gS.drumMute >> l) & 1u) continue;
+            if (atStep && ((drumSuppress >> l) & 1u)) continue;
+            const volatile StepLocks& L = gS.drumLock[l][s];
+            int mi = L.micro - MICRO_ZERO;
+            if (!MicroMatches(mi, which)) continue;
+            if (!EvalCond(L.cond, l, loop)) continue;
+            int32_t off = base + mi * period / 24;
+            if (off < 0) off = 0;
+            bool acc = (gS.drumAccent[l] >> s) & 1u;
+            uint8_t vel = L.vel ? LockVelocity(L.vel) : (acc ? 127 : drumVel);
+            uint8_t rem; uint32_t iv;
+            RetrigFor(L, rem, iv);
+            AddEvent(SE_DRUM_ON, (uint8_t)l, vel, nowSamples + (uint32_t)off, LockLen(L, drumLen), iv, rem, 0);
+        }
+        if (atStep) drumSuppress = 0;
+    }
+
     void Tick()
     {
         sinceTick = 0;
 
         if (gS.playing) {
+            bool restart = pendingReset;
             int next = NextStep();
-            if (pendingReset)   loopCount = 0;     // (re)started: first loop
+            if (restart)        loopCount = 0;     // (re)started: first loop
             else if (next == 0) loopCount++;
             gS.step = (uint8_t)next;
             pendingReset = false;
-            const int s = gS.step;
 
-            // Melodic step.
-            SeqMelOff();
-            uint8_t vel = gS.seqVel[s];
-            bool hasNotes = gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3];
-            bool melPlays = hasNotes && EvalCond(gS.seqCond[s], MEL_TRACK);
-            for (int w = 0; w < 4; w++) {
-                uint32_t m = melPlays ? (gS.seqNotes[s][w] & ~melSuppress[w]) : 0;
-                melSuppress[w] = 0;
-                seqMel[w] = m;
-                while (m) {
-                    int b = __builtin_ctz(m);
-                    m &= m - 1;
-                    NoteOn(MEL_CHANNEL, (uint8_t)(w * 32 + b), vel);
-                    SetPitchCV(w * 32 + b);
-                }
-            }
-            melGateLeft = (period * gateNum) >> 12;
-            if (melGateLeft < 1) melGateLeft = 1;
+            // This step's on-time and late trigs (on a restart, early ones
+            // too: there was no previous tick to queue them).
+            ScheduleStep(next, loopCount, 0, restart ? SCHED_ALL : SCHED_ON_OR_LATE);
 
-            // Drum step.
-            SeqDrumOff();
-            uint16_t hits = 0;
-            for (int l = 0; l < NUM_LANES; l++) {
-                if (!((gS.drumSteps[l] >> s) & 1u)) continue;
-                if ((gS.drumMute >> l) & 1u) continue;
-                if ((drumSuppress >> l) & 1u) continue;
-                if (!EvalCond(gS.drumCond[l][s], l)) continue;
-                bool acc = (gS.drumAccent[l] >> s) & 1u;
-                NoteOn(DRUM_CHANNEL, gS.laneNote[l], acc ? 127 : drumVel);
-                hits |= (uint16_t)(1u << l);
-            }
-            drumSuppress = 0;
-            drumSeqSounding = hits;
-            gS.drumFlash = (uint16_t)(hits | drumPadHeld);
-            drumGateLeft = period / 2 < 2400 ? period / 2 : 2400;
-            if (hits & 1u) kickTrigLeft = TRIG_SAMPLES;
+            // The following step's early (negative micro-timing) trigs.
+            int after = NextStep();
+            uint32_t afterLoop = after == 0 ? loopCount + 1 : loopCount;
+            ScheduleStep(after, afterLoop, period, SCHED_EARLY);
 
             clockPulseLeft = TRIG_SAMPLES;
         }
@@ -438,19 +623,16 @@ private:
                 NoteOn(MEL_CHANNEL, (uint8_t)note, qVel[note]);
                 SetPitchCV(note);
                 if (gS.rec && gS.playing) {
-                    // This step has already played, so no double trigger.
-                    gS.seqNotes[gS.step][note >> 5] |= 1u << (note & 31);
-                    gS.seqVel[gS.step] = qVel[note];
+                    // This step has already been queued, so no double trigger.
+                    int st = gS.step;
+                    if (!(gS.seqNotes[st][0] | gS.seqNotes[st][1] | gS.seqNotes[st][2] | gS.seqNotes[st][3]))
+                        LockReset(gS.seqLock[st]);
+                    gS.seqNotes[st][note >> 5] |= 1u << (note & 31);
+                    gS.seqVel[st] = qVel[note];
                 }
             }
         }
         UpdateSounding();
-    }
-
-    void RunGates()
-    {
-        if (melGateLeft > 0 && --melGateLeft == 0) SeqMelOff();
-        if (drumGateLeft > 0 && --drumGateLeft == 0) SeqDrumOff();
     }
 
     void SetPitchCV(int note)
@@ -496,7 +678,7 @@ private:
         }
         if (s >= MAX_STEPS) return;
         if (!(gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3]))
-            gS.seqCond[s] = 0;
+            LockReset(gS.seqLock[s]);
         gS.seqNotes[s][note >> 5] |= 1u << (note & 31);
         gS.seqVel[s] = vel;
     }
@@ -509,7 +691,7 @@ private:
             s = NextStep();
             drumSuppress |= (uint16_t)(1u << lane);
         }
-        if (!((gS.drumSteps[lane] >> s) & 1u)) gS.drumCond[lane][s] = 0;
+        if (!((gS.drumSteps[lane] >> s) & 1u)) LockReset(gS.drumLock[lane][s]);
         gS.drumSteps[lane] |= 1u << s;
         if (vel >= 110) gS.drumAccent[lane] |= 1u << s;
         else            gS.drumAccent[lane] &= ~(1u << s);
@@ -590,13 +772,19 @@ private:
         int r = pad / 10 - 1, c = pad % 10 - 1;
         if (gS.clearHeld) clearUsed = true;
 
-        // While a step is held, its condition picker covers half the grid.
+        // While a step is held, its lock editor covers half the grid:
+        // top row = parameter tabs, three rows below = values.
         if (gS.page == PAGE_NONE && gS.holdActive) {
             bool inPicker = gS.holdPickerLow ? (r < 4) : (r >= 4);
             if (inPicker) {
-                int row = gS.holdPickerLow ? (3 - r) : (7 - r);   // 0 = top row of picker
-                int idx = row * 8 + c;
-                if (idx < NUM_CONDS) SetHeldCond(idx);
+                int row = gS.holdPickerLow ? (3 - r) : (7 - r);   // 0 = top row of editor
+                if (row == 0) {
+                    if (c == LT_CLEAR) ClearHeldLocks();
+                    else               gS.lockTab = (uint8_t)c;
+                } else {
+                    int idx = (row - 1) * 8 + c;
+                    if (idx < LockTabCount(gS.lockTab)) SetHeldLock(idx);
+                }
                 return;
             }
         }
@@ -631,7 +819,7 @@ private:
         int s = gS.seqPage * 8 + c;
         if (gS.clearHeld) {           // Clear + pad: empty that step
             for (int w = 0; w < 4; w++) gS.seqNotes[s][w] = 0;
-            gS.seqCond[s] = 0;
+            LockReset(gS.seqLock[s]);
             return;
         }
         int note = DegreeToNote(gS.seqRowOffset + r, gS.scale, gS.root);
@@ -645,7 +833,7 @@ private:
             gS.seqNotes[s][note >> 5] |= bit;
             if (wasEmpty) {
                 gS.seqVel[s] = 100;
-                gS.seqCond[s] = 0;
+                LockReset(gS.seqLock[s]);
             }
             if (!gS.playing) {
                 NoteOn(MEL_CHANNEL, (uint8_t)note, 100);   // audition
@@ -655,7 +843,7 @@ private:
         HoldStep(pad, (uint8_t)s, (uint8_t)note, flags, r >= 4);
     }
 
-    // A step pad goes down: show its condition picker until it's released.
+    // A step pad goes down: show its lock editor until it's released.
     void HoldStep(uint8_t pad, uint8_t step, uint8_t noteOrLane, uint8_t flags, bool pickerLow)
     {
         padSrc[pad]   = SRC_STEP;
@@ -664,26 +852,43 @@ private:
         padFlags[pad] = flags;
         heldStepPad   = pad;
         gS.holdPickerLow = pickerLow;
-        gS.holdCond   = HeldCondRef();
         gS.holdActive = 1;
+        CopyHeldLocks();
     }
 
-    uint8_t HeldCondRef()
+    volatile StepLocks& HeldLocks()
     {
         uint8_t p = heldStepPad;
-        if (padFlags[p] & PF_DRUM) return gS.drumCond[padNote[p]][padStep[p]];
-        return gS.seqCond[padStep[p]];
+        if (padFlags[p] & PF_DRUM) return gS.drumLock[padNote[p]][padStep[p]];
+        return gS.seqLock[padStep[p]];
     }
 
-    void SetHeldCond(int idx)
+    void CopyHeldLocks()
     {
+        volatile StepLocks& l = HeldLocks();
+        gS.holdLock.cond  = l.cond;  gS.holdLock.vel   = l.vel;
+        gS.holdLock.len   = l.len;   gS.holdLock.micro = l.micro;
+        gS.holdLock.rprob = l.rprob; gS.holdLock.rnum  = l.rnum;
+        gS.holdLock.rrate = l.rrate;
+    }
+
+    void SetHeldLock(int idx)
+    {
+        int tab = gS.lockTab;
+        int n = LockTabCount(tab);
+        if (n == 0) return;
         if (idx < 0) idx = 0;
-        if (idx >= NUM_CONDS) idx = NUM_CONDS - 1;
-        uint8_t p = heldStepPad;
-        if (padFlags[p] & PF_DRUM) gS.drumCond[padNote[p]][padStep[p]] = (uint8_t)idx;
-        else                       gS.seqCond[padStep[p]] = (uint8_t)idx;
-        padFlags[p] |= PF_EDITED;
-        gS.holdCond = (uint8_t)idx;
+        if (idx >= n) idx = n - 1;
+        LockSet(HeldLocks(), tab, idx);
+        padFlags[heldStepPad] |= PF_EDITED;
+        CopyHeldLocks();
+    }
+
+    void ClearHeldLocks()
+    {
+        LockReset(HeldLocks());
+        padFlags[heldStepPad] |= PF_EDITED;
+        CopyHeldLocks();
     }
 
     void StepRelease(uint8_t pad)
@@ -695,7 +900,7 @@ private:
             if ((f & PF_REMOVE) && !(f & PF_EDITED)) {
                 gS.drumSteps[lane]  &= ~(1u << s);
                 gS.drumAccent[lane] &= ~(1u << s);
-                gS.drumCond[lane][s] = 0;
+                LockReset(gS.drumLock[lane][s]);
             }
         } else {
             int note = padNote[pad];
@@ -703,7 +908,7 @@ private:
             if ((f & PF_REMOVE) && !(f & PF_EDITED)) {
                 gS.seqNotes[s][note >> 5] &= ~(1u << (note & 31));
                 if (!(gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3]))
-                    gS.seqCond[s] = 0;
+                    LockReset(gS.seqLock[s]);
             }
         }
         padFlags[pad] = 0;
@@ -713,7 +918,7 @@ private:
             for (int i = 11; i <= 88; i++) {
                 if (i != pad && padSrc[i] == SRC_STEP) { heldStepPad = (uint8_t)i; break; }
             }
-            if (heldStepPad) gS.holdCond = HeldCondRef();
+            if (heldStepPad) CopyHeldLocks();
             else             gS.holdActive = 0;
         }
     }
@@ -761,7 +966,7 @@ private:
                     flags |= PF_REMOVE;   // removed on release, unless edited
                 } else {
                     gS.drumSteps[lane] |= bit;
-                    gS.drumCond[lane][s] = 0;
+                    LockReset(gS.drumLock[lane][s]);
                 }
                 HoldStep(pad, (uint8_t)s, (uint8_t)lane, flags, true);
             } else {
@@ -852,7 +1057,7 @@ private:
         ClearMask(qPendingOn); ClearMask(qPendingOff); ClearMask(qSounding);
         drumSeqSounding = drumPadHeld = 0;
         gS.drumFlash = 0;
-        melGateLeft = drumGateLeft = 0;
+        evCount = 0;                 // drop queued sequencer notes
         // Keep held step pads (so their release still works); forget the rest.
         for (int i = 0; i < 100; i++) if (padSrc[i] != SRC_STEP) padSrc[i] = SRC_NONE;
         heldDrumPad = 0;
@@ -923,7 +1128,8 @@ private:
             return;
         }
         if (gS.holdActive && heldStepPad) {
-            SetHeldCond(gS.holdCond + dir);
+            if (gS.lockTab != LT_CLEAR)
+                SetHeldLock(LockGet(gS.holdLock, gS.lockTab) + dir);
             return;
         }
         if (gS.mode == MODE_SEQ) {
@@ -947,7 +1153,7 @@ private:
         } else {
             for (int s = 0; s < MAX_STEPS; s++) {
                 for (int w = 0; w < 4; w++) gS.seqNotes[s][w] = 0;
-                gS.seqCond[s] = 0;
+                LockReset(gS.seqLock[s]);
             }
         }
     }
@@ -1065,7 +1271,7 @@ private:
     {
         gS.drumSteps[l] = 0;
         gS.drumAccent[l] = 0;
-        for (int s = 0; s < MAX_STEPS; s++) gS.drumCond[l][s] = 0;
+        for (int s = 0; s < MAX_STEPS; s++) LockReset(gS.drumLock[l][s]);
     }
 };
 

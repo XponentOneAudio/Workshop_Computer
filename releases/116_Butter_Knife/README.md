@@ -11,7 +11,7 @@ Plug a Novation **Launchpad X** (or Launchpad Mini MK3) into the Computer's USB-
 | **LIVE-Q** | Custom (yellow) | The same keyboard, but each note waits for the next 16th-note step |
 | **DRUM** | Capture MIDI (orange) | 16-lane drum step sequencer with accents, mutes and playable pads |
 
-Every step can have an **Elektron-style trig condition** (probability, loop ratios like 1:4, Fill, First, PRE). A **MIX** page sends the Bread & Butter's other MIDI messages: volume, pan, expression, reverb, bend range, tuning, master volume, hold and sostenuto.
+Every step can have **Elektron-style parameter locks**: trig condition (probability, loop ratios like 1:4, Fill, First, PRE), velocity, note length, micro-timing and retrig (chance, number of hits, rate). A **MIX** page sends the Bread & Butter's other MIDI messages: volume, pan, expression, reverb, bend range, tuning, master volume, hold and sostenuto.
 
 Melodic notes go out on **MIDI channel 1** and drums on **channel 10**.
 
@@ -90,7 +90,7 @@ The Computer's USB-C port has a power budget of about **150 mA**. A Launchpad wi
 ### SEQ: melodic step sequencer
 
 - Columns are steps and rows are scale notes, low at the bottom. Press a pad to add a note; tap a lit pad to remove it. A step can hold several notes, so it can play chords.
-- **Hold** a note pad to set the step's trig condition (see below). The condition applies to every note in that step. Steps with a condition are purple.
+- **Hold** a note pad to edit the step's parameter locks (see below). The locks apply to every note in that step. Steps with locks are purple.
 - **Left / Right** move through the four pages of 8 steps. **Up / Down** move by an octave.
 - Root-note rows are lit dim blue so you can keep your place. The playhead is white.
 - While stopped, adding a note plays it so you can hear it.
@@ -122,24 +122,39 @@ Drum pad lanes (General MIDI notes), bottom row first:
 
 - Press a drum pad to play it and select its lane. The step and accent rows then show that lane.
 - **Hold a drum pad and press Up / Down** to change the note (sound) that pad and its lane play, one MIDI note at a time. Each new note plays as you step through so you can hear it. The pattern keeps its steps.
-- **Hold a step pad** (rows 8–7) to set that step's trig condition. Steps with a condition are pink.
+- **Hold a step pad** (rows 8–7) to edit that step's parameter locks. Each lane's steps have their own locks. Steps with locks are pink.
 - **Left / Right** switch between steps 1–16 and 17–32 when the pattern is longer than 16 steps.
 - While recording, a pad hit at velocity 110 or more is recorded as an accent.
 
 Which of these sounds exist depends on the Bread & Butter's drum kit. The notes follow the General MIDI drum map.
 
-### Trig conditions
+### Parameter locks
 
-Hold any step pad, in SEQ or DRUM, and a **condition picker** appears over the other half of the grid:
+Hold any step pad, in SEQ or DRUM, and the **lock editor** appears over the other half of the grid. Its top row is eight tabs; the three rows below hold that tab's values, with the current value lit white:
 
-| Picker row | Options (left → right) |
-|---|---|
-| 1 | Probability: **100%** (always, the default), 88, 75, 63, 50, 38, 25, 13% (green → red) |
-| 2 | Loop ratios **1:2, 2:2, 1:3, 2:3, 3:3, 1:4, 2:4, 3:4** (purple) |
-| 3 | **4:4, 1:8, 4:8, 8:8**, **FILL, !FILL** (blue), **1ST, !1ST** (cyan) |
-| 4 | **PRE, !PRE** (magenta) |
+| Tab | Parameter | Values (left → right, row by row) |
+|---|---|---|
+| 1 purple | **Condition** | row 1: **100%** (default), 88, 75, 63, 50, 38, 25, 13% · row 2: **1:2, 2:2, 1:3, 2:3, 3:3, 1:4, 2:4, 3:4** · row 3: **4:4, 1:8, FILL, !FILL, 1ST, !1ST, PRE, !PRE** |
+| 2 green | **Velocity** | first pad (grey) = default, then 23 levels from 6 up to 127 |
+| 3 yellow | **Length** | default (grey), then 1/8, 1/4, 3/8, 1/2, 5/8, 3/4, 7/8, 1, 1¼, 1½, 1¾, 2, 2½, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48 steps |
+| 4 cyan | **Micro-timing** | 23 positions: 11 early (cyan), **on the step** (blue, default), 11 late (orange). Each is 1/24 of a step, so up to almost half a step either way |
+| 5 orange | **Retrig chance** | off (grey, default), then 23 chances from about 4% up to 100% |
+| 6 pink | **Retrig hits** | total hits: 2, 3, **4** (default) … 25 |
+| 7 magenta | **Retrig rate** | 1/1, 1/2, 1/3, 1/4, 1/5, 1/6, 1/8, 1/10, 1/12, 1/16, 1/20, 1/24, **1/32** (default), 1/40, 1/48, 1/64, 1/80 notes |
+| 8 red | **Clear** | press to reset all of the held step's locks |
 
-Press an option while still holding the step, or press **Up / Down** to step through the list. The current choice is white. Release the step and it keeps the condition (it isn't removed, even though a tap would remove it).
+- **Choosing values:** press a tab, then a value, while still holding the step. **Up / Down** also step the current tab's value one at a time. The editor remembers the last tab you used.
+- **Releasing:** the step keeps its locks. A quick tap on a lit step still removes it, but once you've changed a lock while holding it, release keeps it.
+- **Defaults:** a step with no locks uses the normal settings. Velocity is the drum Y knob (or 127 for an accent), or the recorded velocity in SEQ. Length is the X knob in SEQ, or a short hit for drums.
+
+**How the locks behave**
+
+- **Velocity** overrides the accent and the Y knob for that step.
+- **Length** can be longer than a step. A long melodic note keeps sounding under the following steps, and is cut short only if the same note is played again.
+- **Micro-timing:** late trigs are delayed after the step, and early ones play before it (the sequencer looks one step ahead). On the very first step after Play, an early trig plays straight away.
+- **Retrig:** when the trig plays, the retrig chance is rolled once. If it passes, the trig repeats for the chosen number of hits at the chosen rate, all at the same velocity. Each repeat is cut off just before the next. The rate follows the tempo and the external clock. With a chance of 100%, the step always retriggers.
+
+**Conditions**
 
 - **Probability**: the step plays with that chance each time it comes round.
 - **A:B**: plays on loop A of every B loops. For example, 1:4 plays on the first of every four times through the pattern and 4:4 on the fourth. The loop count starts at the first loop when you press Play, or after a reset.
@@ -206,7 +221,7 @@ Copy `build/butter_knife.uf2` onto the program card.
 
 ## Ideas for later
 
-- Per-step velocity, note length and micro-timing (Elektron "parameter locks").
+- Parameter locks for MIX-page values (pan, reverb send) per step.
 - Use separate MIDI channels for the sequencer and live playing, so a bass line and a lead can have different sounds.
 - Save patterns to flash.
 - A second MIDI output on Pulse Out 2 + CV Out 2, using a PIO UART.

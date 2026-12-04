@@ -328,7 +328,7 @@ static void RenderSeq(void)
             } else if (MaskTest(gS.seqNotes[s], note)) {
                 col = !inLen ? C_RED_DIM
                     : s == cur ? C_WHITE
-                    : gS.seqCond[s] ? C_PURPLE      // has a trig condition
+                    : LockAny(gS.seqLock[s]) ? C_PURPLE   // has parameter locks
                     : C_CYAN;
             } else if (s == cur) {
                 col = C_GREY;
@@ -380,7 +380,7 @@ static void RenderDrums(void)
         uint8_t col;
         if (!inLen)        col = on ? C_RED_DIM : C_OFF;
         else if (s == cur) col = on ? C_WHITE : C_GREY;
-        else if (on)       col = gS.drumCond[lane][s] ? C_PINK : C_ORANGE;
+        else if (on)       col = LockAny(gS.drumLock[lane][s]) ? C_PINK : C_ORANGE;
         else               col = C_DIM;
         SetPad(r, c, col);
 
@@ -458,11 +458,13 @@ static void RenderScalePage(void)
             SetPad(1, c, black[c] == gS.root ? C_BLUE : C_DIM);
 }
 
-// Condition picker: four rows over the half of the grid the held pad isn't in.
-//   row 1: 100 88 75 63 50 38 25 13 %         (green → red)
-//   row 2: 1:2 2:2 1:3 2:3 3:3 1:4 2:4 3:4     (purple)
-//   row 3: 4:4 1:8 4:8 8:8 FILL !FILL 1ST !1ST (purple, blue, cyan)
-//   row 4: PRE !PRE                            (magenta)
+// Lock editor, shown over the half of the grid the held step pad isn't in.
+//
+//   top row:  COND  VEL  LEN  MICRO  RTRG%  RTRG#  RATE  CLEAR   (tabs)
+//   rows 2-4: up to 24 values for the selected tab; current value white
+//
+// Condition values: row 2 = 100 88 75 63 50 38 25 13 %, row 3 = 1:2 2:2
+// 1:3 2:3 3:3 1:4 2:4 3:4, row 4 = 4:4 1:8 FILL !FILL 1ST !1ST PRE !PRE.
 static uint8_t CondColour(int idx)
 {
     static const uint8_t prob[8] = {C_GREEN, 17, C_YELLOW, 12, C_ORANGE, 8, C_RED, 4};
@@ -479,16 +481,43 @@ static uint8_t CondColour(int idx)
     }
 }
 
-static void RenderCondPicker(void)
+static const uint8_t kTabOn[8]  = {C_PURPLE, C_GREEN, C_YELLOW, C_CYAN, C_ORANGE, C_PINK, C_MAGENTA, C_RED};
+static const uint8_t kTabOff[8] = {C_PURPLE_DIM, C_GREEN_DIM, C_YELLOW_DIM, C_CYAN_DIM,
+                                   C_ORANGE_DIM, C_PINK_DIM, C_MAGENTA_DIM, C_RED_DIM};
+
+static uint8_t LockValueColour(int tab, int idx)
 {
-    int top = gS.holdPickerLow ? 3 : 7;
-    for (int row = 0; row < 4; row++) {
+    switch (tab) {
+        case LT_COND:
+            return CondColour(idx);
+        case LT_MICRO:
+            if (idx == MICRO_ZERO) return C_BLUE;          // on the step
+            return idx < MICRO_ZERO ? C_CYAN_DIM : C_ORANGE_DIM;   // early / late
+        case LT_VEL:
+        case LT_LEN:
+        case LT_RPROB:
+            if (idx == 0) return C_GREY;                   // default / off
+            return kTabOff[tab];
+        default:
+            return kTabOff[tab];
+    }
+}
+
+static void RenderLockEditor(void)
+{
+    const int top = gS.holdPickerLow ? 3 : 7;
+    const int tab = gS.lockTab;
+    for (int c = 0; c < 8; c++)
+        SetPad(top, c, c == tab ? kTabOn[c] : kTabOff[c]);
+
+    const int count = LockTabCount(tab);
+    const int cur = LockGet(gS.holdLock, tab);
+    for (int row = 0; row < 3; row++) {
         for (int c = 0; c < 8; c++) {
             int idx = row * 8 + c;
             uint8_t col = C_OFF;
-            if (idx < NUM_CONDS)
-                col = (idx == gS.holdCond) ? (uint8_t)C_WHITE : CondColour(idx);
-            SetPad(top - row, c, col);
+            if (idx < count) col = idx == cur ? (uint8_t)C_WHITE : LockValueColour(tab, idx);
+            SetPad(top - 1 - row, c, col);
         }
     }
 }
@@ -548,7 +577,7 @@ static void Render(void)
                 case MODE_LIVEQ: RenderKeyboard(true);    break;
                 default:         RenderDrums();           break;
             }
-            if (gS.holdActive) RenderCondPicker();
+            if (gS.holdActive) RenderLockEditor();
     }
 
     // Top row: arrows + mode buttons.

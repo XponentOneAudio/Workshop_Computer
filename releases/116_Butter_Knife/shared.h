@@ -52,20 +52,107 @@ struct TrigCond {
 };
 
 static const TrigCond kConds[] = {
-    // Row 1: probability
+    // Value row 1: probability
     {COND_PROB, 100, 0}, {COND_PROB, 88, 0}, {COND_PROB, 75, 0}, {COND_PROB, 63, 0},
     {COND_PROB, 50, 0},  {COND_PROB, 38, 0}, {COND_PROB, 25, 0}, {COND_PROB, 13, 0},
-    // Row 2: ratios
+    // Value row 2: ratios
     {COND_RATIO, 1, 2}, {COND_RATIO, 2, 2}, {COND_RATIO, 1, 3}, {COND_RATIO, 2, 3},
     {COND_RATIO, 3, 3}, {COND_RATIO, 1, 4}, {COND_RATIO, 2, 4}, {COND_RATIO, 3, 4},
-    // Row 3
-    {COND_RATIO, 4, 4}, {COND_RATIO, 1, 8}, {COND_RATIO, 4, 8}, {COND_RATIO, 8, 8},
-    {COND_FILL, 0, 0},  {COND_NFILL, 0, 0}, {COND_FIRST, 0, 0}, {COND_NFIRST, 0, 0},
-    // Row 4
-    {COND_PRE, 0, 0},   {COND_NPRE, 0, 0},
+    // Value row 3
+    {COND_RATIO, 4, 4}, {COND_RATIO, 1, 8}, {COND_FILL, 0, 0}, {COND_NFILL, 0, 0},
+    {COND_FIRST, 0, 0}, {COND_NFIRST, 0, 0}, {COND_PRE, 0, 0}, {COND_NPRE, 0, 0},
 };
 
 #define NUM_CONDS ((int)(sizeof(kConds) / sizeof(kConds[0])))
+
+// ── Parameter locks (Elektron style) ─────────────────────────────────
+// Every drum step and every melodic step carries one of these. Each field
+// is an index into the value list for that parameter; the defaults mean
+// "no lock" (use the normal velocity, length, timing, no retrig).
+struct StepLocks {
+    uint8_t cond;    // kConds index, 0 = always
+    uint8_t vel;     // 0 = default, 1..23 = locked velocity
+    uint8_t len;     // 0 = default, else kLenEighths index
+    uint8_t micro;   // 0..22, 11 = on the step; offset = (micro-11)/24 of a step
+    uint8_t rprob;   // retrig chance: 0 = off, 1..23 → ~4..100 %
+    uint8_t rnum;    // retrig triggers in total = rnum + 2
+    uint8_t rrate;   // kRetrigRates index
+};
+
+// Tabs along the top row of the lock editor.
+enum LockTab : uint8_t {
+    LT_COND = 0, LT_VEL, LT_LEN, LT_MICRO, LT_RPROB, LT_RNUM, LT_RRATE, LT_CLEAR,
+};
+
+#define MICRO_ZERO      11
+#define RNUM_DEFAULT    2      // 4 triggers
+#define RRATE_DEFAULT   12     // 1/32 notes
+
+// Note length in eighths of a step (a step is a 16th note).
+static const uint16_t kLenEighths[24] = {
+    0, 1, 2, 3, 4, 5, 6, 7,              // default, 1/8 .. 7/8 step
+    8, 10, 12, 14, 16, 20, 24, 32,       // 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4 steps
+    40, 48, 64, 96, 128, 192, 256, 384,  // 5, 6, 8, 12, 16, 24, 32, 48 steps
+};
+
+// Retrig rate as a note value: 1/1, 1/2 ... 1/80 (as on Elektron boxes).
+static const uint8_t kRetrigRates[17] = {
+    1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64, 80,
+};
+
+static inline int LockTabCount(int tab)
+{
+    switch (tab) {
+        case LT_COND:  return NUM_CONDS;
+        case LT_MICRO: return 23;
+        case LT_RRATE: return 17;
+        case LT_CLEAR: return 0;
+        default:       return 24;
+    }
+}
+
+static inline int LockGet(const volatile StepLocks& l, int tab)
+{
+    switch (tab) {
+        case LT_COND:  return l.cond;
+        case LT_VEL:   return l.vel;
+        case LT_LEN:   return l.len;
+        case LT_MICRO: return l.micro;
+        case LT_RPROB: return l.rprob;
+        case LT_RNUM:  return l.rnum;
+        case LT_RRATE: return l.rrate;
+        default:       return 0;
+    }
+}
+
+static inline void LockSet(volatile StepLocks& l, int tab, int v)
+{
+    uint8_t b = (uint8_t)v;
+    switch (tab) {
+        case LT_COND:  l.cond  = b; break;
+        case LT_VEL:   l.vel   = b; break;
+        case LT_LEN:   l.len   = b; break;
+        case LT_MICRO: l.micro = b; break;
+        case LT_RPROB: l.rprob = b; break;
+        case LT_RNUM:  l.rnum  = b; break;
+        case LT_RRATE: l.rrate = b; break;
+        default: break;
+    }
+}
+
+static inline void LockReset(volatile StepLocks& l)
+{
+    l.cond = 0; l.vel = 0; l.len = 0; l.micro = MICRO_ZERO;
+    l.rprob = 0; l.rnum = RNUM_DEFAULT; l.rrate = RRATE_DEFAULT;
+}
+
+static inline bool LockAny(const volatile StepLocks& l)
+{
+    return l.cond || l.vel || l.len || l.micro != MICRO_ZERO || l.rprob;
+}
+
+static inline uint8_t LockVelocity(int idx) { return (uint8_t)((idx * 127 + 11) / 23); }
+static inline int     LockRetrigPercent(int idx) { return (idx * 100 + 11) / 23; }
 
 // ── MIX page ─────────────────────────────────────────────────────────
 // Faders are 7 pads tall (rows 1-7); the top row holds switches/actions.
@@ -130,16 +217,17 @@ struct SharedState {
     uint8_t  clearHeld;
     uint8_t  fillHeld;
 
-    // ── Trig conditions, drum sounds ─────────────────────────────────
-    uint8_t  drumCond[NUM_LANES][MAX_STEPS];   // index into kConds
-    uint8_t  seqCond[MAX_STEPS];
+    // ── Parameter locks (incl. trig conditions), drum sounds ─────────
+    StepLocks drumLock[NUM_LANES][MAX_STEPS];
+    StepLocks seqLock[MAX_STEPS];
     uint8_t  laneNote[NUM_LANES];              // MIDI note each drum lane plays
 
-    // A step pad being held: the condition picker is shown over the
-    // half of the grid that the held pad isn't in.
+    // A step pad being held: the lock editor is shown over the half of
+    // the grid that the held pad isn't in.
     uint8_t  holdActive;
-    uint8_t  holdPickerLow;   // 1 = picker on rows 1-4, 0 = rows 5-8
-    uint8_t  holdCond;        // condition of the held step
+    uint8_t  holdPickerLow;   // 1 = editor on rows 1-4, 0 = rows 5-8
+    StepLocks holdLock;       // copy of the held step's locks, for the LEDs
+    uint8_t  lockTab;         // LockTab shown in the editor
 
     // ── MIX page ─────────────────────────────────────────────────────
     ChanMix  mix[2];          // 0 = melodic (ch 1), 1 = drums (ch 10)
