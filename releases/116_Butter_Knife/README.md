@@ -37,6 +37,13 @@ How it works: Pulse Out 1 is driven by the RP2040's hardware UART at 31,250 baud
 
 The Computer's USB-C port has a power budget of about **150 mA**. A Launchpad with bright LEDs can draw more than that, so a **powered USB hub** between the Computer and the Launchpad is recommended. Hubs are supported.
 
+### If the Launchpad shows its own layout
+
+Butter Knife switches the Launchpad into Programmer mode when it connects. If both power up together, the Launchpad can still be booting, so the card repeats the switch several times over the first 8 seconds and then checks the Launchpad's mode every 2 seconds. If the Launchpad still shows its own layout (for example, Note lit green):
+
+- Check the **middle-right LED** on the Computer. If it's off, the Launchpad hasn't connected over USB at all. Try a powered hub, or plug the Launchpad in after the Computer has started.
+- Unplug and replug the Launchpad's USB cable, or reload the card.
+
 ---
 
 ## Panel

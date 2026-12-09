@@ -131,6 +131,29 @@ static void RearmRx(void)
     }
 }
 
+// Incoming SysEx is collected here; the only message we care about is the
+// Launchpad's reply to a mode readback: F0 00 20 29 02 <dev> 0E <mode> F7.
+static uint8_t  s_sx[16];
+static uint8_t  s_sx_len = 0;
+static volatile int8_t s_lp_mode = -1;   // -1 unknown, 0 Live, 1 Programmer
+static volatile bool   s_mode_reply = false;
+
+static void SysexBytes(const uint8_t* b, int n, bool end)
+{
+    for (int i = 0; i < n; i++) {
+        if (b[i] == 0xF0) s_sx_len = 0;
+        if (s_sx_len < sizeof(s_sx)) s_sx[s_sx_len++] = b[i];
+    }
+    if (!end) return;
+    if (s_sx_len == 9 && s_sx[0] == 0xF0 && s_sx[1] == 0x00 && s_sx[2] == 0x20 &&
+        s_sx[3] == 0x29 && s_sx[4] == 0x02 && (s_sx[5] == 0x0C || s_sx[5] == 0x0D) &&
+        s_sx[6] == 0x0E && s_sx[8] == 0xF7) {
+        s_lp_mode = (int8_t)s_sx[7];
+        s_mode_reply = true;
+    }
+    s_sx_len = 0;
+}
+
 static void HandlePacket(const uint8_t* p)
 {
     uint8_t cable = p[0] >> 4;
@@ -148,8 +171,16 @@ static void HandlePacket(const uint8_t* p)
     } else if (cin == MIDI_CIN_CONTROL_CHANGE) {
         s_led_cable = (int8_t)cable;
         PushEvent(EV_BUTTON, d1, d2);
+    } else if (cin == MIDI_CIN_SYSEX_START) {
+        SysexBytes(&p[1], 3, false);
+    } else if (cin == MIDI_CIN_SYSEX_END_1BYTE) {
+        SysexBytes(&p[1], 1, true);
+    } else if (cin == MIDI_CIN_SYSEX_END_2BYTE) {
+        SysexBytes(&p[1], 2, true);
+    } else if (cin == MIDI_CIN_SYSEX_END_3BYTE) {
+        SysexBytes(&p[1], 3, true);
     }
-    // Aftertouch, SysEx replies etc. are ignored.
+    // Aftertouch etc. are ignored.
 }
 
 static void ClearDriverState(void)
@@ -166,6 +197,9 @@ static void ClearDriverState(void)
     s_last_itf    = TUSB_INDEX_INVALID_8;
     s_tx_busy     = false;
     s_stage_len   = 0;
+    s_sx_len      = 0;
+    s_lp_mode     = -1;
+    s_mode_reply  = false;
 }
 
 // ── TinyUSB class driver callbacks ───────────────────────────────────
@@ -292,6 +326,18 @@ static void EnterProgrammerMode(void)
     // ignores the other's message, so send both on every cable.
     static const uint8_t lpx[]  = {0xF0, 0x00, 0x20, 0x29, 0x02, 0x0C, 0x0E, 0x01, 0xF7};
     static const uint8_t mini[] = {0xF0, 0x00, 0x20, 0x29, 0x02, 0x0D, 0x0E, 0x01, 0xF7};
+    for (uint8_t c = 0; c < s_num_cables; c++) {
+        StageSysex(c, lpx, sizeof(lpx));
+        StageSysex(c, mini, sizeof(mini));
+    }
+}
+
+// Ask the Launchpad which mode it's in (it answers with the same message
+// plus the mode byte).
+static void RequestMode(void)
+{
+    static const uint8_t lpx[]  = {0xF0, 0x00, 0x20, 0x29, 0x02, 0x0C, 0x0E, 0xF7};
+    static const uint8_t mini[] = {0xF0, 0x00, 0x20, 0x29, 0x02, 0x0D, 0x0E, 0xF7};
     for (uint8_t c = 0; c < s_num_cables; c++) {
         StageSysex(c, lpx, sizeof(lpx));
         StageSysex(c, mini, sizeof(mini));
@@ -638,19 +684,55 @@ void LaunchpadCore1Main(void)
 
     uint32_t lastRender = 0;
     uint32_t connectTime = 0;
+    uint32_t lastModeCheck = 0;
+    int      retryIdx = 0;
+
+    // When a Launchpad powers up at the same time as the Computer, it can
+    // enumerate before its own firmware is ready and ignore the first
+    // "Programmer mode" message, leaving it in its standalone Note layout.
+    // So re-send it (and redraw every LED) a few times while it boots...
+    static const uint32_t kRetryMs[] = {600, 1500, 3000, 5000, 8000};
+    const int kNumRetries = (int)(sizeof(kRetryMs) / sizeof(kRetryMs[0]));
 
     while (true) {
         tuh_task();
 
         if (s_connected && s_fresh) {
             s_fresh = false;
-            connectTime = time_us_32();
+            connectTime = lastModeCheck = time_us_32();
+            retryIdx = 0;
             memset(s_sent, 0xFF, sizeof(s_sent));   // force a full redraw
             EnterProgrammerMode();
             gS.lpConnected = 1;
         }
 
         uint32_t now = time_us_32();
+
+        if (s_connected) {
+            uint32_t since = now - connectTime;
+            // ...until it confirms it's in Programmer mode.
+            if (!(s_mode_reply && s_lp_mode == 1) && retryIdx < kNumRetries &&
+                since > kRetryMs[retryIdx] * 1000u) {
+                retryIdx++;
+                EnterProgrammerMode();
+                memset(s_sent, 0xFF, sizeof(s_sent));
+                RequestMode();
+            }
+            // ...and keep checking afterwards, in case it falls out of
+            // Programmer mode (e.g. its settings menu was opened).
+            if (now - lastModeCheck > 2000000u) {
+                lastModeCheck = now;
+                RequestMode();
+            }
+            if (s_mode_reply) {
+                s_mode_reply = false;
+                if (s_lp_mode != 1) {
+                    EnterProgrammerMode();
+                    memset(s_sent, 0xFF, sizeof(s_sent));
+                }
+            }
+        }
+
         // Give the Launchpad a moment to switch modes before the first frame.
         if (s_connected && (now - connectTime) > 100000 && (now - lastRender) > 8000) {
             lastRender = now;
