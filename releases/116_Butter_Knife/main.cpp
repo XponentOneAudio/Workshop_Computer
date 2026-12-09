@@ -14,6 +14,7 @@
 #include "ComputerCard.h"
 #include "shared.h"
 #include "launchpad.h"
+#include "storage.h"
 
 #include "pico/multicore.h"
 #include "hardware/uart.h"
@@ -23,6 +24,7 @@
 
 volatile SharedState gS;
 EventQueue gEvents;
+volatile Pattern gPat[NUM_PATTERNS];
 
 // ── MIDI wiring ──────────────────────────────────────────────────────
 #define MIDI_UART        uart1
@@ -39,6 +41,7 @@ EventQueue gEvents;
 enum PadSource : uint8_t {
     SRC_NONE = 0, SRC_LIVE, SRC_LIVEQ, SRC_DRUM, SRC_AUDITION,
     SRC_STEP,       // a SEQ or DRUM step pad (condition editing while held)
+    SRC_PATTERN,    // a pattern pad on the Pattern page (hold + tap = copy)
 };
 
 class ButterKnife : public ComputerCard
@@ -47,25 +50,24 @@ public:
     ButterKnife()
     {
         memset((void*)&gS, 0, sizeof(gS));
-        gS.length       = 16;
+        for (int i = 0; i < NUM_PATTERNS; i++) PatternReset(gPat[i]);
+        gS.curPat       = 0;
+        gS.queuedPat    = -1;
+        gS.songLoop     = 1;
         gS.mode         = MODE_SEQ;
         gS.page         = PAGE_NONE;
         gS.scale        = 1;                     // natural minor
         gS.root         = 0;                     // C
         gS.seqRowOffset = 3 * kScales[1].n;      // bottom row = C2
         gS.liveBase     = 48;                    // C3
-        for (int s = 0; s < MAX_STEPS; s++) gS.seqVel[s] = 100;
 
-        // A basic beat so there's something to hear straight away.
-        gS.drumSteps[0] = 0x11111111;            // kick on every beat
-        gS.drumSteps[1] = 0x10101010;            // snare on 2 and 4
-        gS.drumSteps[2] = 0x55555555;            // closed hat on 8ths
-        gS.drumAccent[2] = 0x11111111;
+        // A basic beat in pattern 1 so there's something to hear straight
+        // away (replaced by the saved project, if there is one).
+        gPat[0].drumSteps[0] = 0x11111111;       // kick on every beat
+        gPat[0].drumSteps[1] = 0x10101010;       // snare on 2 and 4
+        gPat[0].drumSteps[2] = 0x55555555;       // closed hat on 8ths
+        gPat[0].drumAccent[2] = 0x11111111;
         for (int l = 0; l < NUM_LANES; l++) gS.laneNote[l] = kDefaultDrumNotes[l];
-        for (int st = 0; st < MAX_STEPS; st++) {
-            LockReset(gS.seqLock[st]);
-            for (int l = 0; l < NUM_LANES; l++) LockReset(gS.drumLock[l][st]);
-        }
 
         // MIX page starting values: General MIDI defaults. Nothing is sent
         // until a fader is touched, so the synth keeps its own settings.
@@ -111,7 +113,13 @@ protected:
         PumpUart();
 
         if (bootTimer < BOOT_INIT_DELAY && ++bootTimer == BOOT_INIT_DELAY)
-            SendSynthInit();
+            SendSynthInit(gS.projectLoaded);
+
+        if (gS.loadDone) {                    // core 1 finished a reload
+            gS.loadDone = 0;
+            ClampPages();
+            if (bootTimer >= BOOT_INIT_DELAY) SendSynthInit(true);
+        }
     }
 
 private:
@@ -184,12 +192,27 @@ private:
         if (txActivity) txActivity--;
     }
 
-    void SendSynthInit()
+    void SendSynthInit(bool withMix = false)
     {
         CC(MEL_CHANNEL, 0x00, 0x00);         // bank: default (melodic)
         Program(MEL_CHANNEL, gS.melProgram);
         CC(DRUM_CHANNEL, 0x00, 0x78);        // bank: drums
         Program(DRUM_CHANNEL, gS.drumProgram);
+        if (!withMix) return;
+        // A loaded project: put the synth's mix back how it was saved.
+        uint8_t keep = gS.mixTarget;
+        for (int t = 0; t < 2; t++) {
+            gS.mixTarget = (uint8_t)t;
+            const uint8_t ch = t ? DRUM_CHANNEL : MEL_CHANNEL;
+            for (int p = MIX_VOLUME; p <= MIX_REVERB; p++) SetMix(p, GetMix(p));
+            SetMix(MIX_BEND, GetMix(MIX_BEND));
+            SetMix(MIX_TUNE, GetMix(MIX_TUNE));
+            CC(ch, 64, gS.mix[t].hold ? 127 : 0);
+            CC(ch, 66, gS.mix[t].sost ? 127 : 0);
+        }
+        gS.mixTarget = keep;
+        SetMix(MIX_DECAY, gS.revDecay);
+        SetMix(MIX_MASTER, gS.masterVol);
     }
 
     // ── 128-bit note masks ───────────────────────────────────────────
@@ -279,8 +302,19 @@ private:
     void StartPlaying()
     {
         if (gS.playing) return;
+        if (gS.job == JOB_LOAD) return;          // wait for the load to finish
         gS.playing = 1;
         pendingReset = true;
+        decidedPat = -1;
+        if (gS.songMode && gS.songLen) {         // songs start from the top
+            gS.songPos = songJump && songJump - 1 < gS.songLen ? (uint8_t)(songJump - 1) : 0;
+            songJump = 0;
+            gS.curPat = gS.song[gS.songPos].pattern;
+            gS.songRep = 0;
+        } else if (gS.queuedPat >= 0) {
+            gS.curPat = (uint8_t)gS.queuedPat;
+            gS.queuedPat = -1;
+        }
         if (!gS.extClock) {       // internal clock: start right now
             intCounter = 0;
             Tick();
@@ -298,7 +332,7 @@ private:
     {
         if (pendingReset) return 0;
         int s = gS.step + 1;
-        return s >= gS.length ? 0 : s;
+        return s >= PAT.length ? 0 : s;
     }
 
     // ── Sequencer voices ─────────────────────────────────────────────
@@ -530,23 +564,24 @@ private:
 
     // base: samples from now to the step's grid position (0, or one step
     // ahead for SCHED_EARLY).
-    void ScheduleStep(int s, uint32_t loop, int32_t base, uint8_t which)
+    void ScheduleStep(int pi, int s, uint32_t loop, int32_t base, uint8_t which)
     {
+        volatile Pattern& P = gPat[pi];
         const bool atStep = which != SCHED_EARLY;   // recording suppression applies
 
         // Melodic: one set of locks for every note in the step.
-        const volatile StepLocks& M = gS.seqLock[s];
+        const volatile StepLocks& M = P.seqLock[s];
         int micro = M.micro - MICRO_ZERO;
-        bool hasNotes = gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3];
+        bool hasNotes = P.seqNotes[s][0] | P.seqNotes[s][1] | P.seqNotes[s][2] | P.seqNotes[s][3];
         if (hasNotes && MicroMatches(micro, which) && EvalCond(M.cond, MEL_TRACK, loop)) {
             int32_t off = base + micro * period / 24;
             if (off < 0) off = 0;
-            uint8_t vel = M.vel ? LockVelocity(M.vel) : gS.seqVel[s];
+            uint8_t vel = M.vel ? LockVelocity(M.vel) : P.seqVel[s];
             uint32_t len = LockLen(M, (uint32_t)((period * gateNum) >> 12));
             uint8_t rem; uint32_t iv;
             RetrigFor(M, rem, iv);
             for (int w = 0; w < 4; w++) {
-                uint32_t m = gS.seqNotes[s][w] & (atStep ? ~melSuppress[w] : 0xFFFFFFFFu);
+                uint32_t m = P.seqNotes[s][w] & (atStep ? ~melSuppress[w] : 0xFFFFFFFFu);
                 while (m) {
                     int b = __builtin_ctz(m);
                     m &= m - 1;
@@ -559,22 +594,58 @@ private:
         // Drums: each lane has its own locks.
         const uint32_t drumLen = (uint32_t)(period / 2 < 2400 ? period / 2 : 2400);
         for (int l = 0; l < NUM_LANES; l++) {
-            if (!((gS.drumSteps[l] >> s) & 1u)) continue;
+            if (!((P.drumSteps[l] >> s) & 1u)) continue;
             if ((gS.drumMute >> l) & 1u) continue;
             if (atStep && ((drumSuppress >> l) & 1u)) continue;
-            const volatile StepLocks& L = gS.drumLock[l][s];
+            const volatile StepLocks& L = P.drumLock[l][s];
             int mi = L.micro - MICRO_ZERO;
             if (!MicroMatches(mi, which)) continue;
             if (!EvalCond(L.cond, l, loop)) continue;
             int32_t off = base + mi * period / 24;
             if (off < 0) off = 0;
-            bool acc = (gS.drumAccent[l] >> s) & 1u;
+            bool acc = (P.drumAccent[l] >> s) & 1u;
             uint8_t vel = L.vel ? LockVelocity(L.vel) : (acc ? 127 : drumVel);
             uint8_t rem; uint32_t iv;
             RetrigFor(L, rem, iv);
             AddEvent(SE_DRUM_ON, (uint8_t)l, vel, nowSamples + (uint32_t)off, LockLen(L, drumLen), iv, rem, 0);
         }
         if (atStep) drumSuppress = 0;
+    }
+
+    // ── Patterns and song ────────────────────────────────────────────
+    static const int PAT_STOP = -2;   // song finished (not looping)
+    int decidedPat = -1;              // next loop's pattern, once decided
+    uint8_t songJump = 0;             // song entry + 1 to jump to at the next loop
+
+    // Called once per loop: which pattern plays next?
+    int DecideNextPattern()
+    {
+        if (gS.songMode && gS.songLen && songJump) {   // "play from here"
+            gS.songPos = (uint8_t)(songJump - 1 < gS.songLen ? songJump - 1 : 0);
+            gS.songRep = 0;
+            songJump = 0;
+            return gS.song[gS.songPos].pattern;
+        }
+        songJump = 0;
+        if (gS.songMode && gS.songLen) {
+            if (gS.songPos >= gS.songLen) gS.songPos = 0;
+            if (++gS.songRep >= gS.song[gS.songPos].repeats) {
+                gS.songRep = 0;
+                if (gS.songPos + 1 >= gS.songLen) {
+                    if (!gS.songLoop) return PAT_STOP;
+                    gS.songPos = 0;
+                } else {
+                    gS.songPos++;
+                }
+            }
+            return gS.song[gS.songPos].pattern;
+        }
+        if (gS.queuedPat >= 0) {
+            int p = gS.queuedPat;
+            gS.queuedPat = -1;
+            return p;
+        }
+        return gS.curPat;
     }
 
     void Tick()
@@ -584,22 +655,50 @@ private:
         if (gS.playing) {
             bool restart = pendingReset;
             int next = NextStep();
-            if (restart)        loopCount = 0;     // (re)started: first loop
-            else if (next == 0) loopCount++;
+            if (restart) {
+                loopCount = 0;                     // (re)started: first loop
+                decidedPat = -1;
+            } else if (next == 0) {
+                // End of a loop: move to the pattern decided one step ago
+                // (when the next loop's early trigs were queued).
+                int np = decidedPat >= 0 ? decidedPat : DecideNextPattern();
+                decidedPat = -1;
+                if (np == PAT_STOP) {
+                    StopPlaying();
+                    gS.songPos = 0;
+                    gS.songRep = 0;
+                    goto quantised;
+                }
+                if (np != gS.curPat) { gS.curPat = (uint8_t)np; loopCount = 0; }
+                else                 loopCount++;
+            }
             gS.step = (uint8_t)next;
             pendingReset = false;
 
             // This step's on-time and late trigs (on a restart, early ones
             // too: there was no previous tick to queue them).
-            ScheduleStep(next, loopCount, 0, restart ? SCHED_ALL : SCHED_ON_OR_LATE);
+            ScheduleStep(gS.curPat, next, loopCount, 0, restart ? SCHED_ALL : SCHED_ON_OR_LATE);
 
-            // The following step's early (negative micro-timing) trigs.
+            // The following step's early (negative micro-timing) trigs. If
+            // that's step 1 of the next loop, decide now which pattern it is.
             int after = NextStep();
-            uint32_t afterLoop = after == 0 ? loopCount + 1 : loopCount;
-            ScheduleStep(after, afterLoop, period, SCHED_EARLY);
+            int afterPat = gS.curPat;
+            uint32_t afterLoop = loopCount;
+            if (after == 0) {
+                if (pendingReset) {
+                    afterLoop = 0;
+                } else {
+                    decidedPat = DecideNextPattern();
+                    afterPat = decidedPat;
+                    afterLoop = (decidedPat == gS.curPat) ? loopCount + 1 : 0;
+                }
+            }
+            if (afterPat != PAT_STOP)
+                ScheduleStep(afterPat, after, afterLoop, period, SCHED_EARLY);
 
             clockPulseLeft = TRIG_SAMPLES;
         }
+quantised:
 
         // Quantised live notes: releases first, then new notes.
         for (int w = 0; w < 4; w++) {
@@ -625,10 +724,10 @@ private:
                 if (gS.rec && gS.playing) {
                     // This step has already been queued, so no double trigger.
                     int st = gS.step;
-                    if (!(gS.seqNotes[st][0] | gS.seqNotes[st][1] | gS.seqNotes[st][2] | gS.seqNotes[st][3]))
-                        LockReset(gS.seqLock[st]);
-                    gS.seqNotes[st][note >> 5] |= 1u << (note & 31);
-                    gS.seqVel[st] = qVel[note];
+                    if (!(PAT.seqNotes[st][0] | PAT.seqNotes[st][1] | PAT.seqNotes[st][2] | PAT.seqNotes[st][3]))
+                        LockReset(PAT.seqLock[st]);
+                    PAT.seqNotes[st][note >> 5] |= 1u << (note & 31);
+                    PAT.seqVel[st] = qVel[note];
                 }
             }
         }
@@ -677,10 +776,10 @@ private:
             Set(melSuppress, note);
         }
         if (s >= MAX_STEPS) return;
-        if (!(gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3]))
-            LockReset(gS.seqLock[s]);
-        gS.seqNotes[s][note >> 5] |= 1u << (note & 31);
-        gS.seqVel[s] = vel;
+        if (!(PAT.seqNotes[s][0] | PAT.seqNotes[s][1] | PAT.seqNotes[s][2] | PAT.seqNotes[s][3]))
+            LockReset(PAT.seqLock[s]);
+        PAT.seqNotes[s][note >> 5] |= 1u << (note & 31);
+        PAT.seqVel[s] = vel;
     }
 
     void RecordDrum(int lane, uint8_t vel)
@@ -691,10 +790,10 @@ private:
             s = NextStep();
             drumSuppress |= (uint16_t)(1u << lane);
         }
-        if (!((gS.drumSteps[lane] >> s) & 1u)) LockReset(gS.drumLock[lane][s]);
-        gS.drumSteps[lane] |= 1u << s;
-        if (vel >= 110) gS.drumAccent[lane] |= 1u << s;
-        else            gS.drumAccent[lane] &= ~(1u << s);
+        if (!((PAT.drumSteps[lane] >> s) & 1u)) LockReset(PAT.drumLock[lane][s]);
+        PAT.drumSteps[lane] |= 1u << s;
+        if (vel >= 110) PAT.drumAccent[lane] |= 1u << s;
+        else            PAT.drumAccent[lane] &= ~(1u << s);
     }
 
     // ── Pads ─────────────────────────────────────────────────────────
@@ -758,6 +857,9 @@ private:
             case SRC_STEP:
                 StepRelease(pad);
                 break;
+            case SRC_PATTERN:
+                if (gS.patHeld == note + 1) gS.patHeld = 0;
+                break;
             default:
                 break;
         }
@@ -771,6 +873,8 @@ private:
         if (padSrc[pad]) PadRelease(pad);   // lost a release somewhere
         int r = pad / 10 - 1, c = pad % 10 - 1;
         if (gS.clearHeld) clearUsed = true;
+        // A reload, copy or clear is rewriting pattern memory: hands off.
+        if (gS.job != JOB_NONE && gS.job != JOB_SAVE) return;
 
         // While a step is held, its lock editor covers half the grid:
         // top row = parameter tabs, three rows below = values.
@@ -792,7 +896,8 @@ private:
         switch (gS.page) {
             case PAGE_MIX:    MixPad(r, c);         return;
             case PAGE_SOUND:  SoundPad(pad, r, c);  return;
-            case PAGE_LENGTH: LengthPad(r, c);      return;
+            case PAGE_PATTERN: PatternPad(pad, r, c); return;
+            case PAGE_SONG:   SongPad(r, c);        return;
             case PAGE_SCALE:  ScalePad(r, c);       return;
             default: break;
         }
@@ -818,22 +923,22 @@ private:
     {
         int s = gS.seqPage * 8 + c;
         if (gS.clearHeld) {           // Clear + pad: empty that step
-            for (int w = 0; w < 4; w++) gS.seqNotes[s][w] = 0;
-            LockReset(gS.seqLock[s]);
+            for (int w = 0; w < 4; w++) PAT.seqNotes[s][w] = 0;
+            LockReset(PAT.seqLock[s]);
             return;
         }
         int note = DegreeToNote(gS.seqRowOffset + r, gS.scale, gS.root);
         if (note < 0 || note > 127) return;
-        bool wasEmpty = !(gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3]);
+        bool wasEmpty = !(PAT.seqNotes[s][0] | PAT.seqNotes[s][1] | PAT.seqNotes[s][2] | PAT.seqNotes[s][3]);
         uint32_t bit = 1u << (note & 31);
         uint8_t flags = 0;
-        if (gS.seqNotes[s][note >> 5] & bit) {
+        if (PAT.seqNotes[s][note >> 5] & bit) {
             flags = PF_REMOVE;            // removed on release, unless edited
         } else {
-            gS.seqNotes[s][note >> 5] |= bit;
+            PAT.seqNotes[s][note >> 5] |= bit;
             if (wasEmpty) {
-                gS.seqVel[s] = 100;
-                LockReset(gS.seqLock[s]);
+                PAT.seqVel[s] = 100;
+                LockReset(PAT.seqLock[s]);
             }
             if (!gS.playing) {
                 NoteOn(MEL_CHANNEL, (uint8_t)note, 100);   // audition
@@ -859,8 +964,8 @@ private:
     volatile StepLocks& HeldLocks()
     {
         uint8_t p = heldStepPad;
-        if (padFlags[p] & PF_DRUM) return gS.drumLock[padNote[p]][padStep[p]];
-        return gS.seqLock[padStep[p]];
+        if (padFlags[p] & PF_DRUM) return PAT.drumLock[padNote[p]][padStep[p]];
+        return PAT.seqLock[padStep[p]];
     }
 
     void CopyHeldLocks()
@@ -898,17 +1003,17 @@ private:
         if (f & PF_DRUM) {
             int lane = padNote[pad];
             if ((f & PF_REMOVE) && !(f & PF_EDITED)) {
-                gS.drumSteps[lane]  &= ~(1u << s);
-                gS.drumAccent[lane] &= ~(1u << s);
-                LockReset(gS.drumLock[lane][s]);
+                PAT.drumSteps[lane]  &= ~(1u << s);
+                PAT.drumAccent[lane] &= ~(1u << s);
+                LockReset(PAT.drumLock[lane][s]);
             }
         } else {
             int note = padNote[pad];
             if (f & PF_AUDITION) NoteOff(MEL_CHANNEL, (uint8_t)note);
             if ((f & PF_REMOVE) && !(f & PF_EDITED)) {
-                gS.seqNotes[s][note >> 5] &= ~(1u << (note & 31));
-                if (!(gS.seqNotes[s][0] | gS.seqNotes[s][1] | gS.seqNotes[s][2] | gS.seqNotes[s][3]))
-                    LockReset(gS.seqLock[s]);
+                PAT.seqNotes[s][note >> 5] &= ~(1u << (note & 31));
+                if (!(PAT.seqNotes[s][0] | PAT.seqNotes[s][1] | PAT.seqNotes[s][2] | PAT.seqNotes[s][3]))
+                    LockReset(PAT.seqLock[s]);
             }
         }
         padFlags[pad] = 0;
@@ -962,16 +1067,16 @@ private:
             uint32_t bit = 1u << s;
             if (r >= 6) {
                 uint8_t flags = PF_DRUM;
-                if (gS.drumSteps[lane] & bit) {
+                if (PAT.drumSteps[lane] & bit) {
                     flags |= PF_REMOVE;   // removed on release, unless edited
                 } else {
-                    gS.drumSteps[lane] |= bit;
-                    LockReset(gS.drumLock[lane][s]);
+                    PAT.drumSteps[lane] |= bit;
+                    LockReset(PAT.drumLock[lane][s]);
                 }
                 HoldStep(pad, (uint8_t)s, (uint8_t)lane, flags, true);
             } else {
-                gS.drumAccent[lane] ^= bit;
-                if (gS.drumAccent[lane] & bit) gS.drumSteps[lane] |= bit;
+                PAT.drumAccent[lane] ^= bit;
+                if (PAT.drumAccent[lane] & bit) PAT.drumSteps[lane] |= bit;
             }
             return;
         }
@@ -1009,15 +1114,172 @@ private:
         }
     }
 
-    void LengthPad(int r, int c)
+    // ── Pattern page ─────────────────────────────────────────────────
+    // Rows 8-7: patterns 1-16.   Rows 6-3: length 1-32.
+    // Row 2: [Song page] [Song on/off] [Loop]
+    // Row 1: [Save] [Reload]  (press twice to confirm)
+    void ClampPages()
     {
-        if (r < 4) return;
-        gS.length = (uint8_t)((7 - r) * 8 + c + 1);
-        // Keep the step pages inside the new length.
-        int maxSeqPage = (gS.length - 1) / 8;
+        int maxSeqPage = (PAT.length - 1) / 8;
         if (gS.seqPage > maxSeqPage) gS.seqPage = (uint8_t)maxSeqPage;
-        int maxDrumPage = (gS.length - 1) / 16;
+        int maxDrumPage = (PAT.length - 1) / 16;
         if (gS.drumPage > maxDrumPage) gS.drumPage = (uint8_t)maxDrumPage;
+    }
+
+    bool PostJob(uint8_t type, uint8_t a = 0, uint8_t b = 0)
+    {
+        if (gS.job != JOB_NONE) return false;
+        gS.jobA = a;
+        gS.jobB = b;
+        __dmb();
+        gS.job = type;
+        return true;
+    }
+
+    void SelectPattern(int p)
+    {
+        if (gS.playing) {
+            // Switch at the end of this loop. A manual choice leaves song mode.
+            gS.songMode = 0;
+            gS.queuedPat = (int8_t)(p == gS.curPat && decidedPat < 0 ? -1 : p);
+            if (decidedPat >= 0) decidedPat = p;   // the next loop is already decided
+        } else {
+            gS.curPat = (uint8_t)p;
+            gS.queuedPat = -1;
+            ClampPages();
+        }
+    }
+
+    void SetSongMode(bool on)
+    {
+        gS.songMode = on;
+        if (on && gS.playing && gS.songLen) {
+            songJump = 1;                       // from the top, at the next loop
+            if (decidedPat >= 0) decidedPat = DecideNextPattern();
+        }
+    }
+
+    void PatternPad(uint8_t pad, int r, int c)
+    {
+        if (r != 0) gS.saveArmed = gS.loadArmed = 0;
+        if (r >= 6) {
+            int p = (7 - r) * 8 + c;
+            if (gS.clearHeld) {                      // Clear + pattern: wipe it
+                PostJob(JOB_CLEAR, (uint8_t)p);
+                return;
+            }
+            if (gS.patHeld && gS.patHeld - 1 != p) { // hold one, tap another: copy
+                PostJob(JOB_COPY, (uint8_t)(gS.patHeld - 1), (uint8_t)p);
+                return;
+            }
+            padSrc[pad] = SRC_PATTERN;
+            padNote[pad] = (uint8_t)p;
+            gS.patHeld = (uint8_t)(p + 1);
+            SelectPattern(p);
+            return;
+        }
+        if (r >= 2) {
+            PAT.length = (uint8_t)((5 - r) * 8 + c + 1);
+            ClampPages();
+            return;
+        }
+        if (r == 1) {
+            if (c == 0) gS.page = PAGE_SONG;
+            else if (c == 1) SetSongMode(!gS.songMode);
+            else if (c == 2) gS.songLoop ^= 1;
+            return;
+        }
+        // Bottom row: Save / Reload.
+        if (c == 0) {
+            gS.loadArmed = 0;
+            if (!gS.saveArmed) { gS.saveArmed = 1; gS.flashResult = 0; return; }
+            if (PostJob(JOB_SAVE)) gS.saveArmed = 0;
+        } else if (c == 1) {
+            gS.saveArmed = 0;
+            if (!gS.loadArmed) { gS.loadArmed = 1; gS.flashResult = 0; return; }
+            StopPlaying();
+            if (PostJob(JOB_LOAD)) gS.loadArmed = 0;
+        } else {
+            gS.saveArmed = gS.loadArmed = 0;
+        }
+    }
+
+    // ── Song page ────────────────────────────────────────────────────
+    // Rows 8-5: the chain, 32 entries.  Rows 4-3: patterns 1-16.
+    // Row 2: repeats 1-8 for the selected entry.
+    // Row 1: [Insert] [Delete] [Song on/off] [Loop] [Play from here] ... [Back]
+    void SongPad(int r, int c)
+    {
+        int cur = gS.songCursor;
+        bool onEntry = cur < gS.songLen;
+        if (r >= 4) {
+            int e = (7 - r) * 8 + c;
+            if (e > gS.songLen) return;
+            if (gS.clearHeld && e < gS.songLen) { DeleteEntry(e); return; }
+            gS.songCursor = (uint8_t)e;
+            return;
+        }
+        if (r >= 2) {
+            int p = (3 - r) * 8 + c;
+            if (onEntry) {
+                gS.song[cur].pattern = (uint8_t)p;
+            } else if (gS.songLen < SONG_MAX) {
+                gS.song[gS.songLen].pattern = (uint8_t)p;
+                gS.song[gS.songLen].repeats = 1;
+                gS.songLen++;
+                gS.songCursor = gS.songLen;          // keep appending
+            }
+            return;
+        }
+        if (r == 1) {
+            if (onEntry) gS.song[cur].repeats = (uint8_t)(c + 1);
+            return;
+        }
+        switch (c) {
+            case 0:                                   // insert a copy before the cursor
+                if (onEntry && gS.songLen < SONG_MAX) {
+                    for (int i = gS.songLen; i > cur; i--) {
+                        gS.song[i].pattern = gS.song[i - 1].pattern;
+                        gS.song[i].repeats = gS.song[i - 1].repeats;
+                    }
+                    gS.songLen++;
+                    if (gS.playing && gS.songPos >= cur) gS.songPos++;
+                }
+                break;
+            case 1: if (onEntry) DeleteEntry(cur); break;
+            case 2: SetSongMode(!gS.songMode); break;
+            case 3: gS.songLoop ^= 1; break;
+            case 4:                                   // play from the selected entry
+                if (!onEntry) break;
+                gS.songMode = 1;
+                songJump = (uint8_t)(cur + 1);
+                if (!gS.playing) StartPlaying();
+                else if (decidedPat >= 0) decidedPat = DecideNextPattern();
+                break;
+            case 7: gS.page = PAGE_PATTERN; break;
+            default: break;
+        }
+    }
+
+    void DeleteEntry(int e)
+    {
+        for (int i = e; i + 1 < gS.songLen; i++) {
+            gS.song[i].pattern = gS.song[i + 1].pattern;
+            gS.song[i].repeats = gS.song[i + 1].repeats;
+        }
+        gS.songLen--;
+        if (gS.songCursor > gS.songLen) gS.songCursor = gS.songLen;
+        if (gS.songPos > e) gS.songPos--;
+        if (gS.songPos >= gS.songLen) gS.songPos = 0;
+    }
+
+    void SongNudge(int dir)                           // Up/Down: repeats
+    {
+        int cur = gS.songCursor;
+        if (cur >= gS.songLen) return;
+        int v = gS.song[cur].repeats + dir;
+        if (v < 1 || v > 64) return;
+        gS.song[cur].repeats = (uint8_t)v;
     }
 
     void ScalePad(int r, int c)
@@ -1094,15 +1356,17 @@ private:
             case 92: Scroll(-1); break;                  // Down
             case 93:                                     // Left
                 if (gS.page == PAGE_MIX) MixNudge(-1);
+                else if (gS.page == PAGE_SONG) { if (gS.songCursor) gS.songCursor--; }
                 else if (gS.page == PAGE_SOUND) gS.soundBank = 0;
                 else if (grid && gS.mode == MODE_SEQ && gS.seqPage > 0) gS.seqPage--;
                 else if (grid && gS.mode == MODE_DRUM) gS.drumPage = 0;
                 break;
             case 94:                                     // Right
                 if (gS.page == PAGE_MIX) MixNudge(+1);
+                else if (gS.page == PAGE_SONG) { if (gS.songCursor < gS.songLen) gS.songCursor++; }
                 else if (gS.page == PAGE_SOUND) gS.soundBank = 1;
-                else if (grid && gS.mode == MODE_SEQ && gS.seqPage < (gS.length - 1) / 8) gS.seqPage++;
-                else if (grid && gS.mode == MODE_DRUM && gS.length > 16) gS.drumPage = 1;
+                else if (grid && gS.mode == MODE_SEQ && gS.seqPage < (PAT.length - 1) / 8) gS.seqPage++;
+                else if (grid && gS.mode == MODE_DRUM && PAT.length > 16) gS.drumPage = 1;
                 break;
             case 95: case 96: case 97: case 98:          // Mode buttons
                 gS.mode = (uint8_t)(cc - 95);
@@ -1113,7 +1377,10 @@ private:
                 break;
             case 79: gS.rec ^= 1; break;                 // Record
             case 59: TogglePage(PAGE_SOUND);  break;
-            case 49: TogglePage(PAGE_LENGTH); break;
+            case 49:
+                if (gS.page == PAGE_SONG) gS.page = PAGE_NONE;
+                else TogglePage(PAGE_PATTERN);
+                break;
             case 39: TogglePage(PAGE_SCALE);  break;
             case 19: TogglePage(PAGE_MIX); break;
             default: break;
@@ -1122,6 +1389,7 @@ private:
 
     void Scroll(int dir)
     {
+        if (gS.page == PAGE_SONG) { SongNudge(dir); return; }
         if (gS.page != PAGE_NONE) return;
         if (heldDrumPad && padSrc[heldDrumPad] == SRC_DRUM) {
             ChangeLaneNote(padNote[heldDrumPad], dir);
@@ -1152,8 +1420,8 @@ private:
             ClearLane(gS.drumLane);
         } else {
             for (int s = 0; s < MAX_STEPS; s++) {
-                for (int w = 0; w < 4; w++) gS.seqNotes[s][w] = 0;
-                LockReset(gS.seqLock[s]);
+                for (int w = 0; w < 4; w++) PAT.seqNotes[s][w] = 0;
+                LockReset(PAT.seqLock[s]);
             }
         }
     }
@@ -1269,9 +1537,9 @@ private:
 
     void ClearLane(int l)
     {
-        gS.drumSteps[l] = 0;
-        gS.drumAccent[l] = 0;
-        for (int s = 0; s < MAX_STEPS; s++) LockReset(gS.drumLock[l][s]);
+        PAT.drumSteps[l] = 0;
+        PAT.drumAccent[l] = 0;
+        for (int s = 0; s < MAX_STEPS; s++) LockReset(PAT.drumLock[l][s]);
     }
 };
 
@@ -1288,6 +1556,7 @@ int main()
     // MIDI buffer) is several KB, far more than core 0's 2 KB stack. As a
     // local it overflowed into core 1's stack and broke the USB host.
     static ButterKnife card;
+    ProjectLoad();          // last saved project, if there is one
 
     // ComputerCard set GPIO 8 up as a plain output for Pulse Out 1.
     // Hand it to UART1 TX instead. The pulse output stage inverts, so

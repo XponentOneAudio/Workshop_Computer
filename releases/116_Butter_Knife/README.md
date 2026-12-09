@@ -13,9 +13,11 @@ Plug a Novation **Launchpad X** (or Launchpad Mini MK3) into the Computer's USB-
 
 Every step can have **Elektron-style parameter locks**: trig condition (probability, loop ratios like 1:4, Fill, First, PRE), velocity, note length, micro-timing and retrig (chance, number of hits, rate). A **MIX** page sends the Bread & Butter's other MIDI messages: volume, pan, expression, reverb, bend range, tuning, master volume, hold and sostenuto.
 
+There are **16 patterns**, which can be chained into a **song** of up to 32 entries, and the whole project can be **saved to flash** and is reloaded at power-up.
+
 Melodic notes go out on **MIDI channel 1** and drums on **channel 10**.
 
-> **Status: beta.** It builds and its sequencer logic has been tested on a desktop computer with simulated input, but it hasn't yet been tried with a real Launchpad and Bread & Butter. Please report what works and what doesn't.
+> **Status: beta.** It builds and its sequencer logic has been tested on a desktop computer with simulated input, and the core features have been confirmed on a real Launchpad X and Bread & Butter. Pattern chaining and flash saving are new and not yet tried on hardware. Please report what works and what doesn't.
 
 ---
 
@@ -80,7 +82,7 @@ Butter Knife switches the Launchpad into Programmer mode when it connects. If bo
  │                        │ [Record]
  │        8 × 8           │ [Clear]
  │        grid            │ [Sound]
- │                        │ [Length]
+ │                        │ [Pattern]
  │                        │ [Scale]
  │                        │ [Fill]
  │                        │ [Mix]
@@ -90,7 +92,7 @@ Butter Knife switches the Launchpad into Programmer mode when it connects. If bo
 - **Play/Stop** starts from step 1, or stops.
 - **Record** arms recording. While armed and playing, notes from LIVE, LIVE-Q and the drum pads are written into the pattern, snapped to the nearest step.
 - **Clear**: tap to clear the melodic pattern (in SEQ / LIVE / LIVE-Q) or the selected drum lane (in DRUM). **Hold Clear and press a pad** to clear only that step (SEQ) or that lane (drum pads).
-- **Sound / Length / Scale** open settings pages over the grid. Press the same button again, or any mode button, to go back.
+- **Sound / Pattern / Scale** open settings pages over the grid. Press the same button again, or any mode button, to go back.
 - **Fill** (hold): while held, steps with the FILL condition play and steps with !FILL don't.
 - **Mix** opens the MIX page (see below). The Panic button is on that page.
 
@@ -200,8 +202,49 @@ The other MIDI messages from the Bread & Butter's implementation:
 ### Settings pages
 
 - **Sound**: 64 program numbers per page; **Left / Right** switch between programs 1–64 and 65–128. Rows are coloured by General MIDI instrument family. Pressing a pad sends a Program Change and plays a test note. In DRUM mode this picks the drum program (channel 10); in the other modes it picks the melodic program (channel 1).
-- **Length**: the top four rows are steps 1–32. Press one to set the pattern length (default 16).
+- **Pattern**: patterns, length, song switches and save (see below).
 - **Scale**: the top row picks Major, Minor, Dorian, Mixolydian, Harmonic minor, Major pentatonic, Minor pentatonic or Chromatic. The bottom two rows are a one-octave piano for choosing the root note.
+
+### Pattern page (Pattern button)
+
+```
+ row 8   [ 1][ 2][ 3][ 4][ 5][ 6][ 7][ 8]   patterns
+ row 7   [ 9][10][11][12][13][14][15][16]
+ row 6   length  1 – 8
+ row 5   length  9 – 16
+ row 4   length 17 – 24
+ row 3   length 25 – 32
+ row 2   [Song page][Song on][Loop]
+ row 1   [Save][Reload] . [result]
+```
+
+- **Patterns**: white = the one playing / being edited, blue = has notes, dim = empty, flashing green = queued.
+  - **Stopped:** pressing a pattern switches to it straight away.
+  - **Playing:** it's queued and starts when the current pattern reaches its end, Elektron-style. Choosing a pattern by hand turns song mode off.
+  - **Copy:** hold a pattern and tap another to copy the first onto the second.
+  - **Clear:** hold **Clear** and tap a pattern to empty it.
+- Each pattern has its **own length** (rows 6–3), melodic steps, drum steps and parameter locks. The sound, scale, drum-pad notes, mutes and MIX settings are shared by all patterns.
+- **Song on** plays the song chain instead of the selected pattern. **Loop** (on by default) repeats the song; with it off, playback stops at the end.
+- **Save**: press twice (the first press makes the pad blink). It takes about a second, during which the Launchpad doesn't respond. Afterwards the result pad lights green (saved) or red (failed).
+- **Reload**: press twice. Stops playback and goes back to the last save. Red means nothing has been saved yet.
+- **At power-up** the last save is loaded automatically, and after the synth's boot pause its sounds and MIX settings are sent to it.
+
+### Song page (Pattern page → Song page)
+
+```
+ rows 8–5  the chain: entries 1 – 32
+ rows 4–3  patterns 1 – 16
+ row 2     repeats 1 – 8 of the selected entry
+ row 1     [Insert][Delete][Song on][Loop][Play from here] . . [Back]
+```
+
+- **Building a song:** with the flashing green "append" slot selected (after the last entry), tap patterns in rows 4–3 to add them to the end of the chain, one entry each.
+- **Editing an entry:** tap an entry to select it (green), then tap a pattern to change it, or a repeats pad to set how many times it plays. **Up / Down** change repeats up to 64. **Left / Right** move the selection.
+- **Insert** duplicates the selected entry; **Delete** removes it (or hold **Clear** and tap an entry).
+- The entry playing is white. Entries are coloured alternately blue and cyan by pattern so repeats of a pattern are easy to spot.
+- **Play from here** turns song mode on and starts (or, if already playing, jumps at the end of the current pattern) from the selected entry.
+- **Play/Stop** in song mode always starts from entry 1.
+- **Back** (or the Pattern button) returns to the Pattern page / grid.
 
 ---
 
@@ -209,7 +252,7 @@ The other MIDI messages from the Bread & Butter's implementation:
 
 - Note On / Note Off. Note Off is sent as Note On with velocity 0 so running status saves bandwidth on the 31,250 baud line.
 - Program Change, from the Sound page.
-- At power-up, after a 1.5 s pause so the synth can boot: bank select 0 + program on channel 1, and bank select `0x78` (drums) + program on channel 10.
+- At power-up, after a 1.5 s pause so the synth can boot: bank select 0 + program on channel 1, and bank select `0x78` (drums) + program on channel 10. If a saved project was loaded, the saved MIX settings follow (and the same is sent after a Reload).
 - From the MIX page: CC 7, 10, 11, 12, 64, 66, 91, 120, 121, 123, RPN 0 and RPN 2 (CC 101/100/6/38), and master volume SysEx (`F0 7F 7F 04 01 00 vv F7`).
 
 All of these are in the Bread & Butter's MIDI implementation.
@@ -230,5 +273,6 @@ Copy `build/butter_knife.uf2` onto the program card.
 
 - Parameter locks for MIX-page values (pan, reverb send) per step.
 - Use separate MIDI channels for the sequencer and live playing, so a bass line and a lead can have different sounds.
-- Save patterns to flash.
+- Several save slots (projects).
+- Per-song tempo.
 - A second MIDI output on Pulse Out 2 + CV Out 2, using a PIO UART.

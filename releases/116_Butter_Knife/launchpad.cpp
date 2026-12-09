@@ -18,6 +18,7 @@
 
 #include "launchpad.h"
 #include "shared.h"
+#include "storage.h"
 
 #include "tusb.h"
 #include "host/usbh_pvt.h"
@@ -356,7 +357,7 @@ static inline void SetPad(int r, int c, uint8_t colour)   // r, c 0-based, r=0 b
 
 static void RenderSeq(void)
 {
-    const int length = gS.length;
+    const int length = PAT.length;
     const int page   = gS.seqPage;
     const int scale  = gS.scale;
     const int root   = gS.root;
@@ -371,10 +372,10 @@ static void RenderSeq(void)
             uint8_t col = C_OFF;
             if (note < 0 || note > 127) {
                 col = C_OFF;
-            } else if (MaskTest(gS.seqNotes[s], note)) {
+            } else if (MaskTest(PAT.seqNotes[s], note)) {
                 col = !inLen ? C_RED_DIM
                     : s == cur ? C_WHITE
-                    : LockAny(gS.seqLock[s]) ? C_PURPLE   // has parameter locks
+                    : LockAny(PAT.seqLock[s]) ? C_PURPLE   // has parameter locks
                     : C_CYAN;
             } else if (s == cur) {
                 col = C_GREY;
@@ -408,12 +409,12 @@ static void RenderKeyboard(bool quantised)
 
 static void RenderDrums(void)
 {
-    const int length = gS.length;
+    const int length = PAT.length;
     const int base   = gS.drumPage * 16;
     const int lane   = gS.drumLane;
     const int cur    = gS.playing ? gS.step : -1;
-    const uint32_t steps  = gS.drumSteps[lane];
-    const uint32_t accent = gS.drumAccent[lane];
+    const uint32_t steps  = PAT.drumSteps[lane];
+    const uint32_t accent = PAT.drumAccent[lane];
 
     // Rows 8-7: steps. Rows 6-5: accents for the same steps.
     for (int i = 0; i < 16; i++) {
@@ -426,7 +427,7 @@ static void RenderDrums(void)
         uint8_t col;
         if (!inLen)        col = on ? C_RED_DIM : C_OFF;
         else if (s == cur) col = on ? C_WHITE : C_GREY;
-        else if (on)       col = LockAny(gS.drumLock[lane][s]) ? C_PINK : C_ORANGE;
+        else if (on)       col = LockAny(PAT.drumLock[lane][s]) ? C_PINK : C_ORANGE;
         else               col = C_DIM;
         SetPad(r, c, col);
 
@@ -448,7 +449,7 @@ static void RenderDrums(void)
             if ((gS.drumFlash >> l) & 1u)  col = C_GREEN;
             else if (l == lane)            col = C_WHITE;
             else if (muted)                col = C_RED_DIM;
-            else if (gS.drumSteps[l])      col = C_YELLOW;
+            else if (PAT.drumSteps[l])      col = C_YELLOW;
             else                           col = C_YELLOW_DIM;
             SetPad(r, c, col);
             SetPad(r, c + 4, muted ? C_RED : C_GREEN_DIM);
@@ -472,19 +473,98 @@ static void RenderSoundPage(void)
     }
 }
 
-static void RenderLengthPage(void)
+static uint32_t s_nowMs;         // for blinking
+
+static uint8_t PatternColour(int p)
+{
+    if (p == gS.curPat)    return C_WHITE;
+    if (p == gS.queuedPat) return (s_nowMs / 125) & 1 ? C_GREEN : C_GREEN_DIM;
+    if ((gS.patUsed >> p) & 1u) return C_BLUE_DIM;
+    return C_DIM;
+}
+
+static void RenderPatternPage(void)
 {
     for (int r = 0; r < 8; r++)
         for (int c = 0; c < 8; c++)
             SetPad(r, c, C_OFF);
+    for (int p = 0; p < NUM_PATTERNS; p++)
+        SetPad(7 - (p >> 3), p & 7, PatternColour(p));
+    // Length of the current pattern, rows 6-3.
     for (int i = 0; i < MAX_STEPS; i++) {
-        int r = 7 - (i >> 3), c = i & 7;
-        uint8_t col = C_OFF;
-        if (i == gS.length - 1) col = C_GREEN;
-        else if (i < gS.length) col = C_GREEN_DIM;
+        uint8_t col;
+        if (i == PAT.length - 1) col = C_GREEN;
+        else if (i < PAT.length) col = C_GREEN_DIM;
         else                    col = C_DIM;
+        SetPad(5 - (i >> 3), i & 7, col);
+    }
+    SetPad(1, 0, C_ORANGE);                                       // Song page
+    SetPad(1, 1, gS.songMode ? C_ORANGE : C_ORANGE_DIM);          // Song on
+    SetPad(1, 2, gS.songLoop ? C_CYAN : C_CYAN_DIM);              // Loop
+    bool blink = (s_nowMs / 200) & 1;
+    bool busy = gS.job == JOB_SAVE || gS.job == JOB_LOAD;
+    uint8_t save = C_RED_DIM, load = C_YELLOW_DIM;
+    if (gS.job == JOB_SAVE)  save = blink ? C_RED : C_OFF;
+    else if (gS.saveArmed)   save = blink ? C_RED : C_RED_DIM;
+    if (gS.job == JOB_LOAD)  load = blink ? C_YELLOW : C_OFF;
+    else if (gS.loadArmed)   load = blink ? C_YELLOW : C_YELLOW_DIM;
+    SetPad(0, 0, save);
+    SetPad(0, 1, load);
+    // Result of the last save/reload: green OK, red failed / nothing saved.
+    if (!busy && gS.flashResult)
+        SetPad(0, 3, gS.flashResult == 1 ? C_GREEN : C_RED);
+}
+
+static void RenderSongPage(void)
+{
+    for (int r = 0; r < 8; r++)
+        for (int c = 0; c < 8; c++)
+            SetPad(r, c, C_OFF);
+    bool blink = (s_nowMs / 125) & 1;
+    // The chain.
+    for (int e = 0; e < SONG_MAX; e++) {
+        int r = 7 - (e >> 3), c = e & 7;
+        uint8_t col = C_OFF;
+        if (e < gS.songLen) {
+            bool playing = gS.playing && gS.songMode && e == gS.songPos;
+            if (e == gS.songCursor) col = playing && blink ? C_WHITE : C_GREEN;
+            else if (playing)       col = C_WHITE;
+            else                    col = (gS.song[e].pattern & 1) ? C_BLUE_DIM : C_CYAN_DIM;
+        } else if (e == gS.songLen && e == gS.songCursor) {
+            col = blink ? C_GREEN_DIM : C_OFF;                  // append here
+        } else if (e == gS.songLen) {
+            col = C_DIM;
+        }
         SetPad(r, c, col);
     }
+    // Patterns: the selected entry's pattern is lit white.
+    int cur = gS.songCursor;
+    bool onEntry = cur < gS.songLen;
+    for (int p = 0; p < NUM_PATTERNS; p++) {
+        uint8_t col = ((gS.patUsed >> p) & 1u) ? C_BLUE_DIM : C_DIM;
+        if (onEntry && gS.song[cur].pattern == p) col = C_WHITE;
+        SetPad(3 - (p >> 3), p & 7, col);
+    }
+    // Repeats of the selected entry.
+    if (onEntry) {
+        int rep = gS.song[cur].repeats;
+        for (int c = 0; c < 8; c++)
+            SetPad(1, c, c + 1 == rep ? C_YELLOW : (c + 1 < rep ? C_YELLOW_DIM : C_DIM));
+    }
+    SetPad(0, 0, onEntry ? C_GREEN_DIM : C_OFF);                // Insert
+    SetPad(0, 1, onEntry ? C_RED_DIM : C_OFF);                  // Delete
+    SetPad(0, 2, gS.songMode ? C_ORANGE : C_ORANGE_DIM);        // Song on
+    SetPad(0, 3, gS.songLoop ? C_CYAN : C_CYAN_DIM);            // Loop
+    SetPad(0, 4, onEntry ? C_GREEN : C_OFF);                    // Play from here
+    SetPad(0, 7, C_GREY);                                       // Back
+}
+
+static void UpdatePatUsed(void)
+{
+    uint16_t used = 0;
+    for (int p = 0; p < NUM_PATTERNS; p++)
+        if (PatternUsed(gPat[p])) used |= (uint16_t)(1u << p);
+    gS.patUsed = used;
 }
 
 static void RenderScalePage(void)
@@ -613,7 +693,8 @@ static void Render(void)
 
     switch (gS.page) {
         case PAGE_SOUND:  RenderSoundPage();  break;
-        case PAGE_LENGTH: RenderLengthPage(); break;
+        case PAGE_PATTERN: RenderPatternPage(); break;
+        case PAGE_SONG:   RenderSongPage();   break;
         case PAGE_SCALE:  RenderScalePage();  break;
         case PAGE_MIX:    RenderMixPage();    break;
         default:
@@ -627,9 +708,10 @@ static void Render(void)
     }
 
     // Top row: arrows + mode buttons.
-    bool arrowsUD = gS.page == PAGE_NONE && (gS.mode != MODE_DRUM || gS.holdActive);
+    bool arrowsUD = (gS.page == PAGE_NONE && (gS.mode != MODE_DRUM || gS.holdActive))
+                    || gS.page == PAGE_SONG;
     bool arrowsLR = (gS.page == PAGE_NONE && (gS.mode == MODE_SEQ || gS.mode == MODE_DRUM))
-                    || gS.page == PAGE_SOUND || gS.page == PAGE_MIX;
+                    || gS.page == PAGE_SOUND || gS.page == PAGE_MIX || gS.page == PAGE_SONG;
     s_want[91] = arrowsUD ? C_DIM : C_OFF;
     s_want[92] = arrowsUD ? C_DIM : C_OFF;
     s_want[93] = arrowsLR ? C_DIM : C_OFF;
@@ -647,7 +729,8 @@ static void Render(void)
     s_want[79] = gS.rec ? C_RED : C_RED_DIM;                         // Rec
     s_want[69] = gS.clearHeld ? C_ORANGE : C_ORANGE_DIM;             // Clear
     s_want[59] = gS.page == PAGE_SOUND  ? C_PINK   : C_PINK_DIM;     // Sound
-    s_want[49] = gS.page == PAGE_LENGTH ? C_GREEN  : C_GREEN_DIM;    // Length
+    s_want[49] = (gS.page == PAGE_PATTERN || gS.page == PAGE_SONG)
+                 ? C_GREEN : (gS.songMode ? C_ORANGE_DIM : C_GREEN_DIM);    // Pattern
     s_want[39] = gS.page == PAGE_SCALE  ? C_PURPLE : C_PURPLE_DIM;   // Scale
     s_want[29] = gS.fillHeld ? C_BLUE : C_BLUE_DIM;                  // Fill
     s_want[19] = gS.page == PAGE_MIX ? C_YELLOW : C_YELLOW_DIM;      // Mix
@@ -677,6 +760,37 @@ static void SendLedChanges(void)
 }
 
 // ── Core 1 main loop ─────────────────────────────────────────────────
+// Work core 0 hands over: anything too slow for its 48 kHz interrupt.
+static void RunJob(void)
+{
+    uint8_t job = gS.job;
+    if (job == JOB_NONE) return;
+    __dmb();
+    switch (job) {
+        case JOB_SAVE:
+            gS.flashResult = ProjectSave() ? 1 : 2;
+            break;
+        case JOB_LOAD:
+            gS.flashResult = ProjectLoad() ? 1 : 2;
+            if (gS.flashResult == 1) gS.loadDone = 1;
+            break;
+        case JOB_COPY:
+            if (gS.jobA < NUM_PATTERNS && gS.jobB < NUM_PATTERNS) {
+                const volatile uint32_t* src = (const volatile uint32_t*)&gPat[gS.jobA];
+                volatile uint32_t* dst = (volatile uint32_t*)&gPat[gS.jobB];
+                for (uint32_t i = 0; i < sizeof(Pattern) / 4; i++) dst[i] = src[i];
+            }
+            break;
+        case JOB_CLEAR:
+            if (gS.jobA < NUM_PATTERNS) PatternReset(gPat[gS.jobA]);
+            break;
+        default:
+            break;
+    }
+    __dmb();
+    gS.job = JOB_NONE;
+}
+
 void LaunchpadCore1Main(void)
 {
     board_init();
@@ -707,6 +821,9 @@ void LaunchpadCore1Main(void)
         }
 
         uint32_t now = time_us_32();
+        s_nowMs = now / 1000;
+
+        RunJob();
 
         if (s_connected) {
             uint32_t since = now - connectTime;
@@ -736,6 +853,7 @@ void LaunchpadCore1Main(void)
         // Give the Launchpad a moment to switch modes before the first frame.
         if (s_connected && (now - connectTime) > 100000 && (now - lastRender) > 8000) {
             lastRender = now;
+            if (gS.page == PAGE_PATTERN || gS.page == PAGE_SONG) UpdatePatUsed();
             Render();
             SendLedChanges();
         }

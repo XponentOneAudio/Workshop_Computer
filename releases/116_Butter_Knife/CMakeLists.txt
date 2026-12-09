@@ -9,6 +9,7 @@ pico_sdk_init()
 add_executable(butter_knife
     main.cpp
     launchpad.cpp
+    storage.cpp
 )
 
 target_compile_options(butter_knife PRIVATE -Wdouble-promotion -Wfloat-conversion -Wall -Wextra)
@@ -21,7 +22,7 @@ target_include_directories(butter_knife PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(butter_knife
     pico_unique_id pico_stdlib pico_multicore
     hardware_dma hardware_i2c hardware_pwm hardware_adc hardware_spi
-    hardware_clocks hardware_uart
+    hardware_clocks hardware_uart hardware_flash
     tinyusb_host tinyusb_board
 )
 

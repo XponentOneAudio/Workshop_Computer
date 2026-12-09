@@ -16,6 +16,7 @@ tags:
   - usb-host
   - probability
   - parameter-locks
+  - song-mode
 
 summary: |
   Turns a Novation Launchpad X (or Mini MK3), plugged into the USB-C port, into a polyphonic melodic
@@ -25,7 +26,8 @@ summary: |
   Melodic notes go out on channel 1 and drums on channel 10. Every step has Elektron-style parameter
   locks: trig condition (probability, A:B loop ratios, Fill, First, PRE), velocity, note length,
   micro-timing and retrig (chance, number of hits, rate). A MIX page sends volume, pan, expression,
-  reverb, bend range, tuning, master volume, hold and sostenuto.
+  reverb, bend range, tuning, master volume, hold and sostenuto. 16 patterns can be chained into a
+  song of up to 32 entries, and the whole project is saved to flash and reloaded at power-up.
 
 uf2:
   - path: butter_knife.uf2

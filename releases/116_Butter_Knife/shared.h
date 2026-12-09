@@ -28,7 +28,8 @@ enum Mode : uint8_t {
 enum Page : uint8_t {
     PAGE_NONE   = 0,
     PAGE_SOUND  = 1,  // program (instrument / kit) picker
-    PAGE_LENGTH = 2,  // pattern length
+    PAGE_PATTERN = 2, // pattern select, length, save / reload
+    PAGE_SONG   = 5,  // pattern chain
     PAGE_SCALE  = 3,  // scale + root
     PAGE_MIX    = 4,  // volume, pan, reverb, bend range ... (MIDI CCs)
 };
@@ -186,16 +187,45 @@ static const int16_t kMixLevels[MIX_NUM][7] = {
     {0, 21, 42, 64, 85, 106, 127},   // master volume
 };
 
+// ── Patterns ─────────────────────────────────────────────────────────
+#define NUM_PATTERNS   16
+#define SONG_MAX       32
+
+struct Pattern {
+    uint32_t  seqNotes[MAX_STEPS][4];        // 128-bit note mask per step
+    uint8_t   seqVel[MAX_STEPS];             // velocity per step
+    StepLocks seqLock[MAX_STEPS];
+    uint32_t  drumSteps[NUM_LANES];          // one bit per step
+    uint32_t  drumAccent[NUM_LANES];         // one bit per step
+    StepLocks drumLock[NUM_LANES][MAX_STEPS];
+    uint8_t   length;                        // 1..32
+    uint8_t   reserved[3];
+};
+
+struct SongEntry {
+    uint8_t pattern;   // 0..15
+    uint8_t repeats;   // 1..64 loops of that pattern
+};
+
+// The pattern being played and edited.
+static_assert(sizeof(Pattern) % 4 == 0, "patterns are copied a word at a time");
+extern volatile Pattern gPat[NUM_PATTERNS];
+#define PAT (gPat[gS.curPat])
+
+// Work that core 0 hands to core 1 because it is slow (flash) or bulky
+// (whole-pattern copies), so it never runs inside the 48 kHz interrupt.
+enum JobType : uint8_t {
+    JOB_NONE = 0,
+    JOB_SAVE,          // write project to flash
+    JOB_LOAD,          // read project from flash
+    JOB_COPY,          // a = source pattern, b = destination
+    JOB_CLEAR,         // a = pattern
+};
+
 struct SharedState {
-    // ── Pattern ──────────────────────────────────────────────────────
-    uint32_t seqNotes[MAX_STEPS][4];   // 128-bit note mask per step
-    uint8_t  seqVel[MAX_STEPS];        // velocity per step
-    uint32_t drumSteps[NUM_LANES];     // one bit per step
-    uint32_t drumAccent[NUM_LANES];    // one bit per step
-    uint16_t drumMute;                 // one bit per lane
+    uint16_t drumMute;     // one bit per lane (global, not per pattern)
 
     // ── Transport ────────────────────────────────────────────────────
-    uint8_t  length;       // 1..32
     uint8_t  step;         // step currently playing
     uint8_t  playing;
     uint8_t  rec;
@@ -217,10 +247,30 @@ struct SharedState {
     uint8_t  clearHeld;
     uint8_t  fillHeld;
 
-    // ── Parameter locks (incl. trig conditions), drum sounds ─────────
-    StepLocks drumLock[NUM_LANES][MAX_STEPS];
-    StepLocks seqLock[MAX_STEPS];
+    // ── Drum sounds ──────────────────────────────────────────────────
     uint8_t  laneNote[NUM_LANES];              // MIDI note each drum lane plays
+
+    // ── Patterns and song ────────────────────────────────────────────
+    uint8_t  curPat;          // pattern playing / being edited
+    int8_t   queuedPat;       // switch at the end of this loop (-1 = none)
+    uint8_t  patHeld;         // pattern pad held on the Pattern page (+1, 0 = none)
+    uint16_t patUsed;         // bit per pattern with any trigs (for the LEDs)
+    SongEntry song[SONG_MAX];
+    uint8_t  songLen;         // entries in use
+    uint8_t  songPos;         // entry playing
+    uint8_t  songRep;         // loops of that entry played so far
+    uint8_t  songCursor;      // entry selected on the Song page (== songLen: append)
+    uint8_t  songMode;        // 1 = play the chain
+    uint8_t  songLoop;        // 1 = loop the chain, 0 = stop at the end
+
+    // ── Flash ────────────────────────────────────────────────────────
+    volatile uint8_t job;     // JobType, set by core 0, cleared by core 1
+    uint8_t  jobA, jobB;
+    uint8_t  saveArmed;       // first press of Save / Reload arms it
+    uint8_t  loadArmed;
+    uint8_t  flashResult;     // 0 = none, 1 = saved/loaded OK, 2 = failed (for LEDs)
+    uint8_t  projectLoaded;   // settings came from flash: resend mix on init
+    volatile uint8_t loadDone; // set by core 1 after a load, cleared by core 0
 
     // A step pad being held: the lock editor is shown over the half of
     // the grid that the held pad isn't in.
@@ -244,6 +294,26 @@ struct SharedState {
 };
 
 extern volatile SharedState gS;
+
+static inline void PatternReset(volatile Pattern& p)
+{
+    for (int st = 0; st < MAX_STEPS; st++) {
+        for (int w = 0; w < 4; w++) p.seqNotes[st][w] = 0;
+        p.seqVel[st] = 100;
+        LockReset(p.seqLock[st]);
+        for (int l = 0; l < NUM_LANES; l++) LockReset(p.drumLock[l][st]);
+    }
+    for (int l = 0; l < NUM_LANES; l++) { p.drumSteps[l] = 0; p.drumAccent[l] = 0; }
+    p.length = 16;
+}
+
+static inline bool PatternUsed(const volatile Pattern& p)
+{
+    for (int l = 0; l < NUM_LANES; l++) if (p.drumSteps[l]) return true;
+    for (int st = 0; st < MAX_STEPS; st++)
+        if (p.seqNotes[st][0] | p.seqNotes[st][1] | p.seqNotes[st][2] | p.seqNotes[st][3]) return true;
+    return false;
+}
 
 // ── Launchpad → core 0 event queue (single producer, single consumer) ──
 enum EventType : uint8_t {
