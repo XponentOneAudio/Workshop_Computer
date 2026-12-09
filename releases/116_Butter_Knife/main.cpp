@@ -1284,7 +1284,10 @@ int main()
 {
     set_sys_clock_khz(144000, true);
 
-    ButterKnife card;
+    // static, not a local: the card object (pattern data, event queue,
+    // MIDI buffer) is several KB, far more than core 0's 2 KB stack. As a
+    // local it overflowed into core 1's stack and broke the USB host.
+    static ButterKnife card;
 
     // ComputerCard set GPIO 8 up as a plain output for Pulse Out 1.
     // Hand it to UART1 TX instead. The pulse output stage inverts, so
