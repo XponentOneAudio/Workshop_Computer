@@ -381,7 +381,7 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 | 7 | Ext clock: PPQN and tracking | 1 (default: one pulse per beat, suits an LFO), 2, 4 (Eurorack 16ths), 24, 48 · Tracking: **Tight** (default; follows every period, for a wobbling LFO) or **Smooth** (averages periods, for steady Eurorack clocks) |
 | 6 | Launch quantise | Immediate, ¼, ½, 1 bar, 2 bars, 4 bars, End of scene |
 | 5 | Record resolution · Scene capacity | 24, 48, 96 PPQN · Auto, 8, 16, 32, 64 (§10.1) |
-| 4 | Pulse In 1 (Play) / Pulse In 2 role | Reset, Next, Random / P2 = Clock or Gate |
+| 4 | Pulse In 1 role in Play mode · clock-stop behaviour | Reset, Next scene, Random scene · Hand back to internal, or Freeze |
 | 3 | Output ranges A–D | 0–5 V (Rorschach default), 0–8 V, ±5 V, 0–10 V… (one pad per output, cycle by pressing) |
 | 2 | Gate outputs | Gate, or 10 ms trigger, per output |
 | 1 | Launchpad brightness, pressure on/off, **FORM calibration**, factory reset | |
