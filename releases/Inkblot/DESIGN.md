@@ -16,9 +16,9 @@ You patch four CVs and up to two gates into the Computer and record them into **
 
 | Item | Note |
 |---|---|
-| Computer hardware | **Rev 1.1 or later is required** for USB host mode (`USBPowerState() == DFP`). Nothing else can be plugged into the Computer's USB port. |
+| Computer hardware | **Rev 1.1.** The Launchpad X has been confirmed to work as a USB device plugged straight into the Computer, which acts as host and powers it. Nothing else can be plugged into the Computer's USB port. |
 | Launchpad X | It is a class-compliant USB MIDI device, so the card runs TinyUSB host plus the `usb_midi_host` driver, as in `26_clockwork` and `EightMU.h`. |
-| USB power | The Launchpad X is bus-powered and draws noticeably more current at full LED brightness. **Risk to test early:** the card should set the Launchpad's LED brightness low with its config SysEx (`F0 00 20 29 02 0C 08 <0-127> F7`). If the pads brown out, use a powered USB hub. Hubs are supported (`CFG_TUH_HUB 1`). |
+| USB power | The Computer powers the Launchpad. Keep LED brightness a little below maximum (the Launchpad Life card uses 96/127) to limit current draw. |
 | Rorschach inputs | From the Lumatic manual: **6 CV inputs at 0–5 V**, clipped outside that range, and **7 gate inputs that accept 2–5 V**. The default output range is therefore 0–5 V. See §3a for the full integration notes. |
 | Flash | Assume a 2 MB card. Scene data goes in the top 512 KB of flash (see §9). A 16 MB card (`FlashSizeBytes()`) could hold far more, which is a v2 idea. |
 
@@ -292,7 +292,7 @@ The card puts the Launchpad into **Programmer mode** when it connects (SysEx `F0
 - The top row sends CC **91–98**: ▲ ▼ ◀ ▶ Session Note Custom CaptureMIDI.
 - LEDs take a note-on (velocity = palette colour; channel 1 static, 2 flashing, 3 pulsing) or RGB SysEx.
 
-> Verify against the *Launchpad X Programmer's Reference Manual*: which of the two USB MIDI interfaces (DAW / MIDI) takes the mode SysEx and LED messages, and the exact RGB SysEx bytes. The driver should listen on both cables.
+> **Reuse the driver from `119_Launchpad_Life`** (branch `claude/launchpad-game-of-life-6qzt4l`): `launchpad.h/.cpp` and `usb_core1.cpp`. It sends Programmer mode on **every** cable, sends LEDs on cable 1 ("LPX MIDI") until the Launchpad sends a press, then switches to whichever cable the presses arrive on. It also keeps a frame buffer and sends only the LEDs that changed, as RGB SysEx (`03 03 <idx> r g b`, 16 LEDs per message). The same file has a ring buffer for MIDI input on core 1.
 
 ### 11.1 Fixed controls
 
@@ -401,14 +401,14 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 
 - The lane engines run at **6 kHz** (every 8 samples), which leaves plenty of CPU. The output stage interpolates per sample for smooth CV on the Audio Outs.
 - Core 1 makes all changes to the data model and sends them to core 0 as commands. Core 0 never allocates memory and only writes into pool blocks that core 1 has already reserved.
-- USB MIDI host code: reuse `usb_midi_host.c` and `tusb_config.h` from `26_clockwork`, or build on `EightMU.h` with `EIGHTMU_NOUSBDRIVER` as a pattern for the Launchpad wrapper class.
+- USB MIDI host and Launchpad code: start from `119_Launchpad_Life`, which runs ComputerCard on core 0 and USB host, Launchpad and UI on core 1 in the same split as this design. Reuse its `usb_midi_host.c`, `tusb_config.h`, `launchpad.h/.cpp`, `usb_core1.cpp` and the `shared.h` cross-core pattern.
 - Suggested source files: `main.cpp`, `Launchpad.h/.cpp` (protocol, LED buffer), `Clock.h`, `Scene.h` (data model), `LaneEngines.h`, `Pool.h`, `Storage.h/.cpp`, `UI.cpp`.
 
 ---
 
 ## 14. Build plan (milestones)
 
-1. **Hello Launchpad.** ComputerCard + USB host on core 1; enter Programmer mode; the grid echoes presses as colours; the Computer LEDs show pad presses. *Check USB power with all 81 LEDs lit.*
+1. **Hello Launchpad.** Fork the Launchpad Life skeleton; the grid echoes presses as colours. *Check USB power with all 81 LEDs lit.*
 2. **Clock + test playback.** Internal and external clock, launch quantise, hard-coded LFO scenes on all 4 CV outs and 2 gates. Measure the Audio Out voltage scale.
 3. **Recording.** Pool allocator, tick averaging, gate edges, record start/stop/length, lane arming, overdub.
 4. **Persistence.** A/B slots, CRC, save while playing, factory reset.
@@ -424,6 +424,5 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 1. **Clock vs. second recorded gate.** The default gives Pulse In 2 to the clock and records G2 from the Launchpad. Is that right for how you play?
 2. **64 short scenes, or fewer longer ones?** The pool gives about 110 bars at 48 PPQN in total. An alternative is 8 banks of 8 scenes, with the lower rows of the grid used for live controls.
 3. **Rorschach patch:** does the recommended patch in §3a suit you (FORM, RANDOM, H-POS, V-POS, CLR SC, H-MIRROR)? Or do you want width and height on the fast Audio Outs?
-6. **Gate voltage:** can you check with Lumatic whether the Computer's roughly 6 V pulse outputs are safe for gate inputs rated 2–5 V?
-4. **Hardware:** do you have a Rev 1.1 Computer? It is needed for USB host.
-5. **Clock source:** what will clock the system? A Workshop System clock or divider, or another card? This decides the default external PPQN.
+4. **Clock source:** what will clock the system? A Workshop System clock or divider, or another card? This decides the default external PPQN.
+5. **Gate voltage:** can you check with Lumatic whether the Computer's roughly 6 V pulse outputs are safe for gate inputs rated 2–5 V?
