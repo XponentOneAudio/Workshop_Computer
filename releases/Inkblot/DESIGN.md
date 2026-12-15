@@ -17,8 +17,8 @@ You patch four CVs and up to two gates into the Computer and record them into **
 | Item | Note |
 |---|---|
 | Computer hardware | **Rev 1.1.** The Launchpad X has been confirmed to work as a USB device plugged straight into the Computer, which acts as host and powers it. Nothing else can be plugged into the Computer's USB port. |
-| Launchpad X | It is a class-compliant USB MIDI device, so the card runs TinyUSB host plus the `usb_midi_host` driver, as in `26_clockwork` and `EightMU.h`. |
-| USB power | The Computer powers the Launchpad. Keep LED brightness a little below maximum (the Launchpad Life card uses 96/127) to limit current draw. |
+| Launchpad X | Confirmed working on a Rev 1.1 Computer by **Butter Knife** (`116_Butter_Knife`, branch `ccr-735b01d0-65rvcz`). That card includes its own USB MIDI host class driver, because Pico SDK 2.2.0 / TinyUSB 0.18 has none, and Inkblot reuses it (§13). The Launchpad Mini MK3 uses the same Programmer-mode layout, so it should work too, within the limits of its smaller feature set. |
+| USB power | The Computer's USB-C port has a budget of about **150 mA** (from Butter Knife's notes). The Launchpad works plugged in directly. Keep LED brightness moderate, and recommend a powered hub in the README for very bright layouts. Hubs are supported. |
 | Rorschach inputs | From the Lumatic manual: **6 CV inputs at 0–5 V**, clipped outside that range, and **7 gate inputs that accept 2–5 V**. The default output range is therefore 0–5 V. See §3a for the full integration notes. |
 | Flash | Assume a 2 MB card. Scene data goes in the top 512 KB of flash (see §9). A 16 MB card (`FlashSizeBytes()`) could hold far more, which is a v2 idea. |
 
@@ -35,11 +35,11 @@ You patch four CVs and up to two gates into the Computer and record them into **
 | CV In 1 | CV lane **C** source | Not used (or Thru) |
 | CV In 2 | CV lane **D** source | Not used (or Thru) |
 | Pulse In 1 | Gate lane **G1** source | **Reset / Next scene / Random scene** trigger (a setting) |
-| Pulse In 2 | **Clock in**. If the setting "P2 = Gate" is on, it is the G2 source instead (see the trade-off below) | **Clock in** |
+| Pulse In 2 | **Clock in** (decided) | **Clock in** |
 
-The normalisation probe is on. With nothing patched into Pulse In 2, the card runs on its **internal clock**. Unpatched CV inputs record as 0 V.
+**Clock takeover** (as Butter Knife does it): external clock takes over as soon as pulses arrive on Pulse In 2, and the card hands back to the internal clock when they stop (§12). The normalisation probe is on, so unplugging the clock cable hands back at once. Unpatched CV inputs record as 0 V.
 
-**Trade-off to note:** there are only two pulse inputs, but we want two recorded gates plus a clock. The default gives the clock priority. G2 is then recorded **from the Launchpad**: in Record mode, pressing the armed scene's pad, or the G2 lane button, writes gate highs. Turning on "P2 = Gate" records G2 from the jack and makes recording free-running at the internal tempo.
+**Gate 2 is recorded from the Launchpad.** Pulse In 2 is the clock, so in Record mode G2 is written by pressing the armed scene's pad or the G2 lane button (pad pressure gives a more expressive feel). G2 can also be a SEQ, LFO or RND lane, which needs no input at all.
 
 ### Outputs
 
@@ -102,7 +102,7 @@ The Computer has 4 CV outputs and 2 pulse outputs, and the Rorschach has 6 CV in
 An alternative patch puts H-WIDTH and V-HEIGHT on the Audio Outs instead of positions. The lane names are only labels: every lane works with any input.
 
 ### Voltage cautions
-- **Gate voltage:** other cards' docs measure the Computer's Pulse Outs at about **5–6 V high**, and the Rorschach manual gives a 2–5 V range for its gate inputs. **Ask Lumatic whether 6 V is safe**, or measure it first. Possible fixes: a small passive divider, or send gate lanes to a CV Out at exactly 5 V, since any lane can be routed to any output.
+- **Gate voltage:** the Computer's Pulse Outs (about 5–6 V high) are **confirmed safe** for the Rorschach's gate inputs. Patch them directly.
 - **CV outputs:** CV Out 1 and 2 are calibrated and can be clamped to exactly 0–5 V. The Audio Outs are not calibrated, so measure and trim them (milestone 2) so that the top of the range really is 5 V. Higher voltages are harmless (the Rorschach clips them) but waste knob travel.
 
 ### Extras for later
@@ -278,7 +278,23 @@ The catch: `copy_to_ram` puts the code in RAM, which shrinks the RAM pool. See �
 | **48 PPQN (default)** | 192 | 1.15 KB | **about 110 bars** |
 | 96 PPQN (fine) | 384 | 2.3 KB | about 55 bars |
 
-At 120 BPM, 48 PPQN is about 10 ms per tick. With interpolation and slew that is smooth for hand gestures and LFOs, which covers most video modulation. The pool uses a simple block allocator (256-byte blocks) and compacts when a scene is cleared. The Launchpad shows "pool nearly full" by turning the logo LED amber.
+At 120 BPM, 48 PPQN is about 10 ms per tick. With interpolation and slew that is smooth for hand gestures and LFOs, which covers most video modulation. The pool uses a simple block allocator (256-byte blocks) and compacts when a scene is cleared.
+
+### 10.1 Scene capacity: user-selectable, shrinking as memory fills
+
+The number of usable pads is set in Settings (§11.4) as **Scene capacity**:
+
+| Setting | Behaviour |
+|---|---|
+| **Auto** (default) | All 64 pads share the pool. An empty pad is **available** (lit dim white) only if the pool still has room for a recording of the current *Record length* (Main knob in Record mode). As the pool fills, available pads go dark **one at a time, from pad 64 (top right) backwards**, so the grid itself works as a fuel gauge. Shortening the record length lights more pads again. |
+| **8 / 16 / 32 / 64 fixed** | The pool is split equally into that many slots. The other pads are switched off. The Main knob's longest record length is capped at what one slot holds, so every slot is always guaranteed its full length. Example at 48 PPQN with 4 CV lanes: 8 slots ≈ 13 bars each, 16 ≈ 6 bars, 32 ≈ 3 bars, 64 ≈ 1.5 bars. |
+
+Rules that apply in both modes:
+- Only **REC** lanes use pool memory. A scene made only of SEQ, LFO, RND, HOLD or THRU lanes costs a few bytes, so it **can always go on any pad**, even when the pool is full. Such pads are never dimmed out.
+- Recording only the lanes you've armed uses proportionally less memory, and the available-pad count updates live while you arm and disarm lanes.
+- If a recording reaches the end of free memory in Auto mode, it stops cleanly at the last whole beat and the pad flashes amber once.
+- Clearing a scene (Down + pad, or Shift + STOP) gives its blocks back to the pool, and pads light up again.
+- The logo LED shows overall pool use: green, then amber above 75 %, then red above 95 %.
 
 The 2 MB flash has room for 2 × 256 KB slots, which is enough for the 128 KB pool plus headroom.
 
@@ -292,7 +308,7 @@ The card puts the Launchpad into **Programmer mode** when it connects (SysEx `F0
 - The top row sends CC **91–98**: ▲ ▼ ◀ ▶ Session Note Custom CaptureMIDI.
 - LEDs take a note-on (velocity = palette colour; channel 1 static, 2 flashing, 3 pulsing) or RGB SysEx.
 
-> **Reuse the driver from `119_Launchpad_Life`** (branch `claude/launchpad-game-of-life-6qzt4l`): `launchpad.h/.cpp` and `usb_core1.cpp`. It sends Programmer mode on **every** cable, sends LEDs on cable 1 ("LPX MIDI") until the Launchpad sends a press, then switches to whichever cable the presses arrive on. It also keeps a frame buffer and sends only the LEDs that changed, as RGB SysEx (`03 03 <idx> r g b`, 16 LEDs per message). The same file has a ring buffer for MIDI input on core 1.
+> **Reuse the driver from `116_Butter_Knife`** (branch `ccr-735b01d0-65rvcz`, confirmed on hardware). Its `launchpad.cpp` is the MIDI host class driver plus the LED renderer, all on core 1. It learns which cable to send LEDs on from incoming pad messages, lights LEDs with **palette colours** (note/CC on channel 1 with the colour as velocity, which uses little USB bandwidth), and **re-sends Programmer mode several times over the first 8 s, then checks the mode with a readback (`F0 00 20 29 02 0C 0E …`) every 2 s**, so a Launchpad that boots slowly is still captured. Inkblot adds RGB SysEx for its few custom colours, such as the FORM family colours. `119_Launchpad_Life` is a second, more heavily commented reference.
 
 ### 11.1 Fixed controls
 
@@ -326,7 +342,7 @@ Scene copy: hold Shift, press the source pad, then the target pad.
 
 ### 11.2 Scenes view (Session)
 The 64 pads are 64 scenes.
-- Empty scene: off. Scene with content: dim, in the scene's colour. Playing: bright, pulsing on the beat. Queued: flashing. Recording: red. Armed: flashing red.
+- Empty scene: dim white if available, off if unavailable (§10.1). Scene with content: dim, in the scene's colour. Playing: bright, pulsing on the beat. Queued: flashing. Recording: red. Armed: flashing red.
 - The colour shows what the scene holds: blue = all REC lanes, green = contains SEQ, purple = contains LFO, white = mixed. You can override this in scene settings.
 - If the Launchpad is sent MIDI clock (0xF8), its built-in flash and pulse modes lock to tempo for free. The card sends clock to the Launchpad at 24 PPQN.
 
@@ -362,9 +378,9 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 | Row | Setting | Choices |
 |---|---|---|
 | 8 | Clock source | Auto (ext if patched), Internal, External |
-| 7 | Ext clock PPQN | 1, 2, 4 (default, 16ths), 8, 24, 48 |
+| 7 | Ext clock: PPQN and tracking | 1 (default: one pulse per beat, suits an LFO), 2, 4 (Eurorack 16ths), 24, 48 · Tracking: **Tight** (default; follows every period, for a wobbling LFO) or **Smooth** (averages periods, for steady Eurorack clocks) |
 | 6 | Launch quantise | Immediate, ¼, ½, 1 bar, 2 bars, 4 bars, End of scene |
-| 5 | Record resolution | 24, 48, 96 PPQN |
+| 5 | Record resolution · Scene capacity | 24, 48, 96 PPQN · Auto, 8, 16, 32, 64 (§10.1) |
 | 4 | Pulse In 1 (Play) / Pulse In 2 role | Reset, Next, Random / P2 = Clock or Gate |
 | 3 | Output ranges A–D | 0–5 V (Rorschach default), 0–8 V, ±5 V, 0–10 V… (one pad per output, cycle by pressing) |
 | 2 | Gate outputs | Gate, or 10 ms trigger, per output |
@@ -374,8 +390,9 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 
 ## 12. Clock engine
 
-- **External:** the card measures the period between Pulse In 2 rising edges and smooths it (a median of the last 3 periods, then a one-pole filter). It interpolates to the internal tick rate (48/96 PPQN) at 48 kHz using a phase accumulator. Each real clock edge **re-aligns the phase**, so drift never builds up.
-- **Clock stopped:** if no edge arrives for 2 × the last period, playback freezes and holds its values. This is a setting; the other choice is to fall back to the internal clock.
+- **External:** the card measures the period between Pulse In 2 rising edges. In **Tight** tracking (default) each new period is used straight away, so a **Workshop System LFO** whose rate you're turning (or that is itself being modulated) bends the tempo of everything instantly. In **Smooth** tracking it takes a median of the last 3 periods and then applies a one-pole filter, which rejects jitter from **Eurorack gates**. Either way a phase accumulator interpolates to the internal tick rate (48/96 PPQN) at 48 kHz, and each real edge **re-aligns the phase**, so drift never builds up.
+- **LFO as clock:** a Workshop LFO is bipolar and crosses Pulse In 2's threshold once per cycle, so it gives one clock per cycle (PPQN 1). Very slow LFOs work: the next item allows for long periods. With Tight tracking and launch quantise set to **Beat**, each LFO cycle is one beat.
+- **Clock stopped / handback:** if no edge arrives for **the longer of 2 s or 2 × the last period**, the card hands back to the internal clock (taking over the last measured tempo, so nothing jumps), as Butter Knife does. The "2 × period" part stops a slow LFO (for example 0.3 Hz) from being mistaken for a stopped clock. A setting can instead make playback freeze and hold until the clock returns.
 - **Internal:** 30–300 BPM, set by tap tempo, by Shift + ▲/▼, or in Settings.
 - **Reset:** Pulse In 1 (when set to Reset) or ▼ realigns everything to bar 1.
 - **MIDI clock out** to the Launchpad, for synced LED animations. A possible v2 addition: USB MIDI clock in from a hub, as a third clock source.
@@ -401,14 +418,14 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 
 - The lane engines run at **6 kHz** (every 8 samples), which leaves plenty of CPU. The output stage interpolates per sample for smooth CV on the Audio Outs.
 - Core 1 makes all changes to the data model and sends them to core 0 as commands. Core 0 never allocates memory and only writes into pool blocks that core 1 has already reserved.
-- USB MIDI host and Launchpad code: start from `119_Launchpad_Life`, which runs ComputerCard on core 0 and USB host, Launchpad and UI on core 1 in the same split as this design. Reuse its `usb_midi_host.c`, `tusb_config.h`, `launchpad.h/.cpp`, `usb_core1.cpp` and the `shared.h` cross-core pattern.
+- USB MIDI host and Launchpad code: start from **`116_Butter_Knife`**. Its `launchpad.cpp` (host class driver and LED renderer), `tusb_config.h` (host-only), `storage.cpp` (sector-by-sector save while core 0 runs from RAM, with a size-checked header and checksum) and its CMake setup are all proven on hardware. That includes the `usbh.c` `-include class/audio/audio.h` workaround for TinyUSB 0.18. Inkblot extends `storage.cpp` to A/B slots. `119_Launchpad_Life`'s `shared.h` is a good, well-commented model for the cross-core structures.
 - Suggested source files: `main.cpp`, `Launchpad.h/.cpp` (protocol, LED buffer), `Clock.h`, `Scene.h` (data model), `LaneEngines.h`, `Pool.h`, `Storage.h/.cpp`, `UI.cpp`.
 
 ---
 
 ## 14. Build plan (milestones)
 
-1. **Hello Launchpad.** Fork the Launchpad Life skeleton; the grid echoes presses as colours. *Check USB power with all 81 LEDs lit.*
+1. **Hello Launchpad.** Start from Butter Knife's driver, CMake and storage; the grid echoes presses; Programmer mode readback works. *Check USB power with all 81 LEDs lit.*
 2. **Clock + test playback.** Internal and external clock, launch quantise, hard-coded LFO scenes on all 4 CV outs and 2 gates. Measure the Audio Out voltage scale.
 3. **Recording.** Pool allocator, tick averaging, gate edges, record start/stop/length, lane arming, overdub.
 4. **Persistence.** A/B slots, CRC, save while playing, factory reset.
@@ -419,10 +436,15 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 
 ---
 
-## 15. Open questions
+## 15. Decisions made
 
-1. **Clock vs. second recorded gate.** The default gives Pulse In 2 to the clock and records G2 from the Launchpad. Is that right for how you play?
-2. **64 short scenes, or fewer longer ones?** The pool gives about 110 bars at 48 PPQN in total. An alternative is 8 banks of 8 scenes, with the lower rows of the grid used for live controls.
-3. **Rorschach patch:** does the recommended patch in §3a suit you (FORM, RANDOM, H-POS, V-POS, CLR SC, H-MIRROR)? Or do you want width and height on the fast Audio Outs?
-4. **Clock source:** what will clock the system? A Workshop System clock or divider, or another card? This decides the default external PPQN.
-5. **Gate voltage:** can you check with Lumatic whether the Computer's roughly 6 V pulse outputs are safe for gate inputs rated 2–5 V?
+1. **Pulse In 2 is the clock.** G2 is recorded from the Launchpad or generated by a lane mode.
+2. **Scene capacity is user-selectable:** Auto, where available pads go dark one at a time as the pool fills, or 8/16/32/64 fixed slots (§10.1).
+3. **The recommended Rorschach patch in §3a is accepted.**
+4. **Clock sources** will be a Workshop System LFO or Eurorack gates. The defaults are PPQN 1 with Tight tracking, plus the slow-LFO-aware handback (§12).
+5. **The Pulse Outs drive the Rorschach's gate inputs directly.** The user has confirmed this is safe.
+6. **Rev 1.1 + Launchpad X** is confirmed working, and Butter Knife is the base for the driver and storage.
+
+## 16. Still to decide (no blockers)
+- Exact colours for each scene type and FORM family. These can be tuned on hardware.
+- Whether the Main knob in Play mode should also have a free (unsynced) speed range when on an external clock.
