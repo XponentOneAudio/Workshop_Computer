@@ -19,7 +19,7 @@ You patch four CVs and up to two gates into the Computer and record them into **
 | Computer hardware | **Rev 1.1 or later is required** for USB host mode (`USBPowerState() == DFP`). Nothing else can be plugged into the Computer's USB port. |
 | Launchpad X | It is a class-compliant USB MIDI device, so the card runs TinyUSB host plus the `usb_midi_host` driver, as in `26_clockwork` and `EightMU.h`. |
 | USB power | The Launchpad X is bus-powered and draws noticeably more current at full LED brightness. **Risk to test early:** the card should set the Launchpad's LED brightness low with its config SysEx (`F0 00 20 29 02 0C 08 <0-127> F7`). If the pads brown out, use a powered USB hub. Hubs are supported (`CFG_TUH_HUB 1`). |
-| Rorschach CV inputs | Retailer listings give the CV inputs as **0–5 V, clipped above that**. Its random section also has gate inputs. Confirm both against the Lumatic manual. The default output range in this design is therefore 0–5 V. |
+| Rorschach inputs | From the Lumatic manual: **6 CV inputs at 0–5 V**, clipped outside that range, and **7 gate inputs that accept 2–5 V**. The default output range is therefore 0–5 V. See §3a for the full integration notes. |
 | Flash | Assume a 2 MB card. Scene data goes in the top 512 KB of flash (see §9). A 16 MB card (`FlashSizeBytes()`) could hold far more, which is a v2 idea. |
 
 ---
@@ -52,11 +52,62 @@ The normalisation probe is on. With nothing patched into Pulse In 2, the card ru
 | Pulse Out 1 | **G1** | Gate, or trigger, set per lane |
 | Pulse Out 2 | **G2** | Same as Pulse Out 1 |
 
-Suggested Rorschach patch: A→H position, B→V position, C→width, D→height, G1/G2→random-section gates. Audio Outs C and D are the faster outputs, so put the parameters that need snappy movement on them.
+For which Rorschach jack to patch each output into, see §3a.
 
 ### LEDs on the Computer
 
 The six LEDs mirror the six lanes: brightness shows the CV level, on/off shows the gate. In Record mode the armed lanes blink. During a save the LEDs run a progress chase.
+
+---
+
+## 3a. Rorschach integration (from the Lumatic manual)
+
+### What the Rorschach accepts
+
+| Rorschach input | Type | What it does |
+|---|---|---|
+| H-WIDTH, V-HEIGHT | CV 0–5 V | Size of the pattern |
+| H-POSITION, V-POSITION | CV 0–5 V | Where on screen the pattern is drawn. The manual's own example is two sine LFOs into H-POS and V-POS, which draws Lissajous-style loops. |
+| FORM | CV 0–5 V | Selects one of **25 patterns**: Blocks 1–4, Grids 5–7, Dust 8–11, Fibonacci 12–15, Lissajous 16, Meandering 17, Wormholes 18–20, Mosaic 21–24, Random 25. The manual says the steps between patterns are very small. |
+| RANDOM | CV 0–5 V | How much randomness is applied to the parameters whose random switch or gate is on |
+| CLR SC | Gate 2–5 V | Turns clear-screen on while the gate is high |
+| H-MIRROR, V-MIRROR | Gate 2–5 V | Turns that mirror on while the gate is high |
+| Random gates: H-W, H-POS, V-H, V-POS | Gate 2–5 V | Turns randomisation on for that parameter while the gate is high |
+
+Two behaviours to design around:
+- **A gate input only works when the Rorschach's matching toggle switch is in its OFF position.** The README and leaflet should tell users to set those switches to OFF.
+- **Some patterns have a loop mode.** While a pattern is looping, changes don't take effect until the loop ends, so a scene change can look late on the screen. That is the Rorschach, not the card.
+
+### FORM: a dedicated lane type
+Selecting a pattern is the most "scene-like" thing you can do on the Rorschach, so FORM gets its own handling rather than a raw voltage:
+
+- A CV lane can have its output type set to **FORM (25 steps)** instead of **Continuous**. Every value the lane produces, whether REC, SEQ, LFO or HOLD, is then **snapped to the centre of one of 25 voltage bands**. With equal spacing, each band is 200 mV wide and pattern *n* is output at about (n − 0.5) × 200 mV. Snapping to the centre gives as much margin as possible against noise and PWM ripple.
+- **A FORM lane should be on CV Out 1 or 2**, because those outputs are calibrated (`CVOutMillivolts`) and the bands are narrow.
+- In **HOLD** mode the Lane Edit view shows a 25-pad picker (5 × 5) to choose the pattern for the scene directly. In **SEQ** mode each step picks a pattern, which gives you a pattern sequencer.
+- **Calibration:** the real band edges on your Rorschach may not be evenly spaced. A *FORM calibration* page in Settings steps the output slowly up from 0 V. You tap a pad each time the pattern changes, and the card stores the 24 edges and uses the midpoints from then on.
+
+### Recommended patch
+
+The Computer has 4 CV outputs and 2 pulse outputs, and the Rorschach has 6 CV inputs and 7 gate inputs, so you have to choose. The default lane names and output ranges follow this patch:
+
+| Computer output | Lane | Rorschach input | Why |
+|---|---|---|---|
+| CV Out 1 | A | **FORM** | Calibrated output for the narrow pattern bands. Each scene can pick its own pattern. |
+| CV Out 2 | B | **RANDOM** | Calibrated, and slow modulation of the random amount suits a PWM output |
+| Audio Out 1 | C | **H-POSITION** | Fast, smooth output for movement and Lissajous shapes |
+| Audio Out 2 | D | **V-POSITION** | Same as Audio Out 1 |
+| Pulse Out 1 | G1 | **CLR SC** | Rhythmic clear-screen flashes in time with the clock |
+| Pulse Out 2 | G2 | **H-MIRROR** (or a random gate) | Mirror switching on the beat |
+
+An alternative patch puts H-WIDTH and V-HEIGHT on the Audio Outs instead of positions. The lane names are only labels: every lane works with any input.
+
+### Voltage cautions
+- **Gate voltage:** other cards' docs measure the Computer's Pulse Outs at about **5–6 V high**, and the Rorschach manual gives a 2–5 V range for its gate inputs. **Ask Lumatic whether 6 V is safe**, or measure it first. Possible fixes: a small passive divider, or send gate lanes to a CV Out at exactly 5 V, since any lane can be routed to any output.
+- **CV outputs:** CV Out 1 and 2 are calibrated and can be clamped to exactly 0–5 V. The Audio Outs are not calibrated, so measure and trim them (milestone 2) so that the top of the range really is 5 V. Higher voltages are harmless (the Rorschach clips them) but waste knob travel.
+
+### Extras for later
+- The Rorschach's **audio output** follows the pattern's movement. In Play mode the Computer's audio inputs are free, so they could take it in to drive a lane in THRU mode or an envelope follower. That would let the picture modulate itself.
+- The manual says the Rorschach's CV inputs **may also respond to audio**. The Audio Outs could run audio-rate LFOs as a later option.
 
 ---
 
@@ -82,7 +133,8 @@ Extra combinations:
 Global
  ├─ clock: source (int/ext), ext PPQN, internal BPM, swing
  ├─ launch quantise, record resolution, Pulse In roles
- ├─ output config ×6: range (min/max mV), trim, gate/trig
+ ├─ output config ×6: routing (lane → jack), range (min/max mV), trim, gate/trig
+ ├─ FORM calibration: 24 band edges in mV
  └─ Scene[64]
      ├─ length (ticks), loop/one-shot, direction, speed ratio
      ├─ follow action (stay / next / prev / random / jump to N) after K loops
@@ -91,6 +143,7 @@ Global
      └─ Lane[6]  (A B C D = CV, G1 G2 = gate)
          ├─ mode: OFF | REC | SEQ | LFO | RANDOM | HOLD | THRU
          ├─ common: depth, offset, slew, mute
+         ├─ output type: Continuous | FORM (25-step quantise, §3a)
          └─ mode params (see §6)
 ```
 
@@ -112,7 +165,7 @@ Every lane of every scene has its own mode. Lanes in one scene can mix modes, fo
 | **THRU** | Passes the matching input live, with depth, offset and slew. Useful for live control over a scene. | Passes the pulse input |
 | **OFF** | Outputs the lane's rest value (0 V by default) | Low |
 
-The common settings (depth, offset, slew, mute) apply after the mode. All values are kept in **output millivolts**, so the same scene gives the same voltages whichever output range is set.
+The common settings (depth, offset, slew, mute) apply after the mode. If the lane's output type is **FORM**, the result is then snapped to the centre of one of the 25 pattern bands (§3a). Depth and offset still work, so the knobs move through patterns in whole steps. All values are kept in **output millivolts**, so the same scene gives the same voltages whichever output range is set.
 
 ---
 
@@ -301,6 +354,10 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 
 *RND / HOLD / THRU:* use the same row-per-parameter pattern with fewer rows.
 
+*FORM lanes:* in HOLD mode, rows 1–5 × columns 1–5 are a **25-pad pattern picker**, coloured by pattern family (Blocks, Grids, Dust, Fibonacci, Lissajous, Meandering, Wormholes, Mosaic, Random). In SEQ mode, hold a step and press a picker pad to choose that step's pattern.
+
+*Output type* is set with Shift + the lane button: Continuous or FORM.
+
 ### 11.4 Settings view (Custom)
 | Row | Setting | Choices |
 |---|---|---|
@@ -311,7 +368,7 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 | 4 | Pulse In 1 (Play) / Pulse In 2 role | Reset, Next, Random / P2 = Clock or Gate |
 | 3 | Output ranges A–D | 0–5 V (Rorschach default), 0–8 V, ±5 V, 0–10 V… (one pad per output, cycle by pressing) |
 | 2 | Gate outputs | Gate, or 10 ms trigger, per output |
-| 1 | Launchpad brightness, pressure on/off, factory reset | |
+| 1 | Launchpad brightness, pressure on/off, **FORM calibration**, factory reset | |
 
 ---
 
@@ -357,7 +414,7 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 4. **Persistence.** A/B slots, CRC, save while playing, factory reset.
 5. **Play macros.** Speed, depth, loop window, shift layer, per-lane targeting, pickup.
 6. **Lane modes.** SEQ, LFO, RND, HOLD, THRU, plus the Lane Edit view.
-7. **Settings view,** output ranges, Pulse In roles.
+7. **Settings view,** output ranges, Pulse In roles, FORM output type, 25-pattern picker and FORM calibration (test it against a real Rorschach).
 8. **Polish.** Glide, follow actions, pressure, undo, MIDI clock to the Launchpad, README, `info.yaml`, leaflet.
 
 ---
@@ -366,6 +423,7 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 
 1. **Clock vs. second recorded gate.** The default gives Pulse In 2 to the clock and records G2 from the Launchpad. Is that right for how you play?
 2. **64 short scenes, or fewer longer ones?** The pool gives about 110 bars at 48 PPQN in total. An alternative is 8 banks of 8 scenes, with the lower rows of the grid used for live controls.
-3. **Output range:** is 0–5 V right for every Rorschach input you'll patch?
+3. **Rorschach patch:** does the recommended patch in §3a suit you (FORM, RANDOM, H-POS, V-POS, CLR SC, H-MIRROR)? Or do you want width and height on the fast Audio Outs?
+6. **Gate voltage:** can you check with Lumatic whether the Computer's roughly 6 V pulse outputs are safe for gate inputs rated 2–5 V?
 4. **Hardware:** do you have a Rev 1.1 Computer? It is needed for USB host.
 5. **Clock source:** what will clock the system? A Workshop System clock or divider, or another card? This decides the default external PPQN.
