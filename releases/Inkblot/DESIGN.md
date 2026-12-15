@@ -263,10 +263,10 @@ The catch: `copy_to_ram` puts the code in RAM, which shrinks the RAM pool. See �
 
 | Use | Estimate |
 |---|---|
-| Firmware code and data (copy_to_ram, ComputerCard, TinyUSB host, app) | about 90–110 KB (**measure with `--print-memory-usage`**) |
+| Firmware code and data (copy_to_ram, ComputerCard, TinyUSB host, app) | **53 KB measured at milestone 1.** Expect it to grow to about 80–100 KB once the app is complete. |
 | Stacks, TinyUSB buffers, LED state, queues | about 16 KB |
 | Scene/lane parameter tables (64 × 6 lanes) | about 8 KB |
-| **Recording pool** | **about 128 KB** (whatever is left over) |
+| **Recording pool** | **at least 128 KB.** The figures below assume 128 KB; if the finished firmware stays small, the pool may reach about 150 KB. |
 
 **Storage format:** CV lanes are packed at 12 bits (2 samples in 3 bytes), stored **per lane**, so lanes that aren't recorded cost nothing. Gates are edge lists, 2 bytes per edge.
 
@@ -417,7 +417,7 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 ```
 
 - The lane engines run at **6 kHz** (every 8 samples), which leaves plenty of CPU. The output stage interpolates per sample for smooth CV on the Audio Outs.
-- Core 1 makes all changes to the data model and sends them to core 0 as commands. Core 0 never allocates memory and only writes into pool blocks that core 1 has already reserved.
+- **Who does what (as in Butter Knife):** core 1 pushes raw pad and button events into a lock-free queue. Core 0 handles them, because UI decisions are cheap, and updates a shared state struct that core 1 reads to draw the LEDs. Slow work such as flash saves, pool compaction and undo snapshots is handed to core 1 as a *job*, like Butter Knife's `RunJob`. Core 0 never allocates memory; it only writes into pool blocks that a job has already reserved.
 - USB MIDI host and Launchpad code: start from **`116_Butter_Knife`**. Its `launchpad.cpp` (host class driver and LED renderer), `tusb_config.h` (host-only), `storage.cpp` (sector-by-sector save while core 0 runs from RAM, with a size-checked header and checksum) and its CMake setup are all proven on hardware. That includes the `usbh.c` `-include class/audio/audio.h` workaround for TinyUSB 0.18. Inkblot extends `storage.cpp` to A/B slots. `119_Launchpad_Life`'s `shared.h` is a good, well-commented model for the cross-core structures.
 - Suggested source files: `main.cpp`, `Launchpad.h/.cpp` (protocol, LED buffer), `Clock.h`, `Scene.h` (data model), `LaneEngines.h`, `Pool.h`, `Storage.h/.cpp`, `UI.cpp`.
 
