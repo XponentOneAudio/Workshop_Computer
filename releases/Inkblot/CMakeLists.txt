@@ -9,6 +9,8 @@ pico_sdk_init()
 add_executable(inkblot
     main.cpp
     launchpad.cpp
+    scenes.cpp
+    engine.cpp
 )
 
 target_compile_options(inkblot PRIVATE -Wdouble-promotion -Wfloat-conversion -Wall -Wextra -O2)

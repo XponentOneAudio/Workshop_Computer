@@ -1,10 +1,11 @@
 // Inkblot: state shared between the two cores.
 //
 // Core 0 (main.cpp): ProcessSample at 48 kHz. Reads the panel, handles the
-//   Launchpad's pad/button events and drives the outputs. It is the only
-//   writer of everything in SharedState except the fields marked "core 1".
+//   Launchpad's pad/button events, runs the clock and scenes, and drives the
+//   outputs. It is the only writer of everything in SharedState except the
+//   fields marked "core 1".
 // Core 1 (launchpad.cpp): USB host. Pushes pad/button events into gEvents
-//   and reads SharedState to work out what every Launchpad LED should show.
+//   and reads SharedState (and gScenes) to work out every Launchpad LED.
 //
 // This follows the split used by 116_Butter_Knife, which is proven on
 // hardware: cheap UI decisions on core 0, all USB and LED traffic on core 1.
@@ -13,31 +14,55 @@
 
 #include <stdint.h>
 
-// ── Milestone 1: hardware check ──────────────────────────────────────
-// The grid is an XY pad: column -> X, row -> Y (both 0..7).
-// See README.md for what each control does in this build.
+enum View : uint8_t { VIEW_SCENES = 0, VIEW_SETTINGS = 1 };
+
+enum ClockState : uint8_t { CLK_INTERNAL = 0, CLK_EXTERNAL = 1, CLK_FROZEN = 2 };
+
+enum Pulse1Role : uint8_t { P1_RESET = 0, P1_NEXT = 1, P1_RANDOM = 2 };
+
+// Launch quantise options (DESIGN.md §8.1)
+enum Quantise : uint8_t {
+    Q_IMMEDIATE = 0, Q_BEAT, Q_2BEATS, Q_BAR, Q_2BARS, Q_4BARS, Q_END_OF_SCENE,
+    Q_COUNT
+};
+
+#define NUM_TEMPO_PRESETS 8
+static const uint16_t kTempoPresets[NUM_TEMPO_PRESETS] = {60, 80, 90, 100, 110, 120, 130, 140};
 
 struct SharedState {
-    // Written by core 0
-    uint8_t  selX, selY;          // last pad pressed (0..7, y = 0 bottom)
-    uint8_t  selValid;            // a pad has been pressed since power-up
-    uint8_t  powerTest;           // switch held down: light every LED
-    uint8_t  brightness;          // Launchpad brightness level 0..7
-    uint64_t heldPads;            // bit (y*8 + x) set while that pad is held
-    uint32_t heldButtons;         // bit n: top row 0..7 (CC 91..98),
-                                  //        side 8..15 (CC 89..19, top first)
-    uint8_t  lastVelocity;        // velocity of the last pad press
-    uint32_t beat;                // internal-clock beat counter (logo flash)
-    uint8_t  gate2;               // Pulse Out 2 latch, toggled by Capture MIDI
+    // ── Written by core 0 ────────────────────────────────────────────
+    uint8_t  view;               // View
+    int8_t   playing;            // scene playing, -1 = stopped
+    int8_t   queued;             // scene waiting to launch, -1 = none
+    uint8_t  mutes;              // bit per lane (A B C D G1 G2)
+    uint8_t  gates;              // bit 0 = G1 output high, bit 1 = G2
+    uint8_t  shift;              // Capture MIDI held
+    uint8_t  thru;               // switch up: outputs follow inputs
+    uint8_t  powerTest;          // switch held down: light every LED
+    uint32_t heldButtons;        // bit n: top row 0..7 (CC 91..98),
+                                 //        side 8..15 (CC 89..19, top first)
+    uint64_t heldPads;           // bit (y*8 + x) set while that pad is held
+    uint8_t  beatTick;           // 0..47 within the current beat
+    uint8_t  clockState;         // ClockState
 
-    // Written by core 1
-    uint8_t  lpConnected;         // a Launchpad is enumerated
-    uint8_t  lpProgrammer;        // it has confirmed Programmer mode
+    // Settings (shown on the Settings view)
+    uint8_t  clockSource;        // ClockSourceSetting (clock.h)
+    uint8_t  ppqnIdx;            // index into kPpqnOptions
+    uint8_t  quantise;           // Quantise
+    uint8_t  tracking;           // Tracking
+    uint8_t  stopMode;           // StopMode
+    uint8_t  pulse1Role;         // Pulse1Role
+    int8_t   tempoPreset;        // index into kTempoPresets, -1 = other
+    uint8_t  brightness;         // Launchpad brightness level 0..7
+
+    // ── Written by core 1 ────────────────────────────────────────────
+    uint8_t  lpConnected;        // a Launchpad is enumerated
+    uint8_t  lpProgrammer;       // it has confirmed Programmer mode
 };
 
 extern volatile SharedState gS;
 
-// Brightness levels offered by Up/Down (Launchpad scale 0..127).
+// Brightness levels (Launchpad scale 0..127).
 static const uint8_t kBrightnessLevels[8] = {16, 32, 48, 64, 80, 96, 112, 127};
 #define DEFAULT_BRIGHTNESS_LEVEL 5   // 96, as in Launchpad Life
 
@@ -64,17 +89,19 @@ static inline uint32_t PackEvent(uint8_t type, uint8_t d1, uint8_t d2)
 }
 
 // Launchpad button numbering (Programmer mode)
-#define CC_UP       91
-#define CC_DOWN     92
-#define CC_LEFT     93
-#define CC_RIGHT    94
-#define CC_SESSION  95
-#define CC_NOTE     96
-#define CC_CUSTOM   97
-#define CC_CAPTURE  98   // Shift in Inkblot
+#define CC_UP       91   // tap tempo     (Shift: tempo +1)
+#define CC_DOWN     92   // restart scene (Shift: tempo -1)
+#define CC_LEFT     93   // previous scene
+#define CC_RIGHT    94   // next scene
+#define CC_SESSION  95   // Scenes view
+#define CC_NOTE     96   // Lane Edit view (milestone 6)
+#define CC_CUSTOM   97   // Settings view
+#define CC_CAPTURE  98   // Shift
 #define LOGO_LED    99
 
 // Side buttons, top (index 0) to bottom (index 7): CC 89, 79, ... 19
+// 0..5 = lanes A B C D G1 G2, 6 = STOP, 7 = UNDO (milestone 3)
+#define SIDE_STOP 6
 static inline int SideIndexFromCC(int cc) { return 8 - cc / 10; }
 static inline int SideCC(int i)            { return (8 - i) * 10 + 9; }
 

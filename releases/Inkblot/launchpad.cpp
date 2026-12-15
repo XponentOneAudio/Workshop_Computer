@@ -22,6 +22,7 @@
 
 #include "launchpad.h"
 #include "shared.h"
+#include "scenes.h"
 
 #include "tusb.h"
 #include "host/usbh_pvt.h"
@@ -368,16 +369,75 @@ static void SendBrightness(uint8_t value)
 static uint8_t  s_want[100];
 static uint32_t s_nowMs;          // for blinking
 
-static inline void SetPad(int x, int y, uint8_t colour)   // x, y 0-based, y=0 bottom
+static inline void SetPad(int x, int y, uint8_t colour)   // x, y 0-based, y = 0 bottom
 {
     s_want[(y + 1) * 10 + (x + 1)] = colour;
 }
 
-// One hue per row, so the whole grid is visibly "alive" in this test build.
-static const uint8_t kRowDim[8]    = {C_RED_DIM, C_ORANGE_DIM, C_YELLOW_DIM, C_GREEN_DIM,
+// Colour per scene family (row of test scenes), dim and bright.
+static const uint8_t kFamDim[8]    = {C_RED_DIM, C_ORANGE_DIM, C_YELLOW_DIM, C_GREEN_DIM,
                                       C_CYAN_DIM, C_BLUE_DIM, C_PURPLE_DIM, C_PINK_DIM};
-static const uint8_t kRowBright[8] = {C_RED, C_ORANGE, C_YELLOW, C_GREEN,
+static const uint8_t kFamBright[8] = {C_RED, C_ORANGE, C_YELLOW, C_GREEN,
                                       C_CYAN, C_BLUE, C_PURPLE, C_PINK};
+
+// Lane colours for the right-hand column: A B C D G1 G2
+static const uint8_t kLaneColour[NUM_LANES] = {C_PURPLE, C_PINK, C_CYAN, C_BLUE, C_ORANGE, C_YELLOW};
+
+static void RenderScenes(void)
+{
+    const int playing = gS.playing, queued = gS.queued;
+    const bool flash = (s_nowMs / 125) & 1;
+    const bool onBeat = gS.beatTick < 12;          // first 16th of each beat
+    const uint64_t held = gS.heldPads;
+
+    for (int s = 0; s < NUM_SCENES; s++) {
+        int x = ScenePadX(s), y = ScenePadY(s);
+        const Scene& sc = gScenes[s];
+        uint8_t col = C_OFF;
+        if (sc.used) {
+            int f = sc.family & 7;
+            col = kFamDim[f];
+            if (s == playing)     col = onBeat ? (uint8_t)C_WHITE : kFamBright[f];
+            else if (s == queued) col = flash ? kFamBright[f] : (uint8_t)C_OFF;
+        }
+        if ((held >> (y * 8 + x)) & 1u) col = C_WHITE;
+        SetPad(x, y, col);
+    }
+}
+
+// Settings view (DESIGN.md §11.4): each row is a setting, each column a
+// value. The current value is white, the other choices dim in the row colour.
+static void SettingRow(int y, int count, int current, uint8_t dimColour)
+{
+    for (int x = 0; x < 8; x++) {
+        uint8_t col = C_OFF;
+        if (x < count) col = (x == current) ? (uint8_t)C_WHITE : dimColour;
+        SetPad(x, y, col);
+    }
+}
+
+static void RenderSettings(void)
+{
+    SettingRow(7, 3, gS.clockSource, C_ORANGE_DIM);   // Auto / Internal / External
+    SettingRow(6, 6, gS.ppqnIdx, C_YELLOW_DIM);       // 1 2 4 8 24 48 PPQN
+    SettingRow(5, Q_COUNT, gS.quantise, C_GREEN_DIM); // launch quantise
+    // Row 4: tracking (pads 1-2) and clock-stop behaviour (pads 5-6)
+    for (int x = 0; x < 8; x++) SetPad(x, 4, C_OFF);
+    SetPad(0, 4, gS.tracking == 0 ? C_WHITE : C_CYAN_DIM);
+    SetPad(1, 4, gS.tracking == 1 ? C_WHITE : C_CYAN_DIM);
+    SetPad(4, 4, gS.stopMode == 0 ? C_WHITE : C_RED_DIM);
+    SetPad(5, 4, gS.stopMode == 1 ? C_WHITE : C_RED_DIM);
+    SettingRow(3, 3, gS.pulse1Role, C_BLUE_DIM);      // Reset / Next / Random
+    SettingRow(2, NUM_TEMPO_PRESETS, gS.tempoPreset, C_PURPLE_DIM);
+    SettingRow(1, 0, -1, C_OFF);
+    // Row 0: Launchpad brightness, shown as a bar
+    for (int x = 0; x < 8; x++)
+        SetPad(x, 0, x <= gS.brightness ? (x == gS.brightness ? C_WHITE : C_GREEN_DIM) : C_OFF);
+
+    // While Shift is held, the clock source pads show what is actually
+    // driving the clock: external (orange) or internal (white).
+    if (gS.shift) SetPad(gS.clockState == CLK_INTERNAL ? 1 : 2, 7, C_ORANGE);
+}
 
 static void Render(void)
 {
@@ -387,46 +447,43 @@ static void Render(void)
         return;
     }
 
-    const uint64_t held = gS.heldPads;
-    const int sx = gS.selX, sy = gS.selY;
-    const bool sel = gS.selValid;
-
-    for (int y = 0; y < 8; y++) {
-        for (int x = 0; x < 8; x++) {
-            uint8_t col = kRowDim[y];
-            if ((held >> (y * 8 + x)) & 1u)       col = C_WHITE;       // held now
-            else if (sel && x == sx && y == sy)   col = kRowBright[y]; // selected
-            else if (sel && (x == sx || y == sy)) col = C_GREY;        // crosshair
-            SetPad(x, y, col);
-        }
-    }
+    if (gS.view == VIEW_SETTINGS) RenderSettings();
+    else RenderScenes();
 
     const uint32_t btn = gS.heldButtons;
 
-    // Top row: arrows (brightness) dim white, the four view buttons in the
-    // colours they will have in the full card. Held buttons light white.
-    static const uint8_t topIdle[8] = {C_DIM, C_DIM, C_DIM, C_DIM,
-                                       C_CYAN_DIM, C_GREEN_DIM, C_YELLOW_DIM, C_ORANGE_DIM};
-    for (int i = 0; i < 8; i++)
-        s_want[91 + i] = ((btn >> i) & 1u) ? (uint8_t)C_WHITE : topIdle[i];
-    if (gS.gate2) s_want[CC_CAPTURE] = C_ORANGE;   // Pulse Out 2 latched on
+    // Top row
+    s_want[CC_UP]      = gS.beatTick < 12 ? C_WHITE : C_DIM;   // tap tempo, flashes on the beat
+    s_want[CC_DOWN]    = C_DIM;
+    s_want[CC_LEFT]    = C_DIM;
+    s_want[CC_RIGHT]   = C_DIM;
+    s_want[CC_SESSION] = gS.view == VIEW_SCENES ? C_CYAN : C_CYAN_DIM;
+    s_want[CC_NOTE]    = C_OFF;                                // Lane Edit: milestone 6
+    s_want[CC_CUSTOM]  = gS.view == VIEW_SETTINGS ? C_YELLOW : C_YELLOW_DIM;
+    s_want[CC_CAPTURE] = gS.shift ? C_ORANGE : C_ORANGE_DIM;
+    for (int i = 0; i < 4; i++) if ((btn >> i) & 1u) s_want[91 + i] = C_WHITE;
 
-    // Right column: Launchpad brightness as a bar (bottom = level 0).
-    // A held button lights white.
-    const int level = gS.brightness;
-    for (int i = 0; i < 8; i++) {
-        int fromBottom = 7 - i;
-        uint8_t col = fromBottom <= level ? C_GREEN : C_OFF;
-        if ((btn >> (8 + i)) & 1u) col = C_WHITE;
+    // Right column: lanes A B C D G1 G2 (red when muted; gates flash when
+    // high), then STOP.
+    for (int i = 0; i < NUM_LANES; i++) {
+        uint8_t col = kLaneColour[i];
+        if ((gS.mutes >> i) & 1u) col = C_RED_DIM;
+        else if (i >= NUM_CV_LANES && ((gS.gates >> (i - NUM_CV_LANES)) & 1u)) col = C_WHITE;
         s_want[SideCC(i)] = col;
     }
+    s_want[SideCC(SIDE_STOP)] = gS.playing >= 0 ? C_RED : C_RED_DIM;
+    s_want[SideCC(7)] = C_OFF;
+    for (int i = 0; i < 8; i++) if ((btn >> (8 + i)) & 1u) s_want[SideCC(i)] = C_WHITE;
 
-    // Logo: green once Programmer mode is confirmed (flashes on the
-    // internal 120 BPM beat), orange while still waiting for confirmation.
-    if (gS.lpProgrammer)
-        s_want[LOGO_LED] = (gS.beat & 1) ? C_GREEN : C_GREEN_DIM;
-    else
-        s_want[LOGO_LED] = ((s_nowMs / 250) & 1) ? C_ORANGE : C_OFF;
+    // Logo: beat flash. White = internal clock, orange = external,
+    // slow red blink = external clock stopped (frozen). Orange blinking
+    // fast = still waiting for Programmer mode.
+    uint8_t logo;
+    if (!gS.lpProgrammer)                   logo = ((s_nowMs / 250) & 1) ? C_ORANGE : C_OFF;
+    else if (gS.clockState == CLK_FROZEN)   logo = ((s_nowMs / 500) & 1) ? C_RED : C_OFF;
+    else if (gS.clockState == CLK_EXTERNAL) logo = gS.beatTick < 12 ? C_ORANGE : C_ORANGE_DIM;
+    else                                    logo = gS.beatTick < 12 ? C_WHITE : C_DIM;
+    s_want[LOGO_LED] = logo;
 }
 
 static void SendLedChanges(void)
