@@ -25,6 +25,18 @@ void     PoolInit();
 uint16_t PoolFreeBlocks();
 void     PoolFreeChain(uint16_t head);
 
+// ── Saving and loading (storage.cpp) ─────────────────────────────────
+// The raw pool, so a save can copy it to flash and a load back.
+uint8_t*  PoolData();          // POOL_BLOCKS * POOL_BLOCK_BYTES bytes
+uint16_t* PoolNext();          // POOL_BLOCKS entries
+// After loading: PoolRebuildBegin(), then PoolClaimChain() for every
+// chain a scene uses, then PoolRebuildEnd() makes every unclaimed block
+// free. PoolClaimChain returns false (and claims nothing) for a chain that
+// is broken or overlaps one already claimed.
+void PoolRebuildBegin();
+bool PoolClaimChain(uint16_t head);
+void PoolRebuildEnd();
+
 // Bumped whenever chains are freed or scenes swap data, so readers drop
 // any cached block (it may now belong to a different chain).
 extern volatile uint32_t gPoolGen;

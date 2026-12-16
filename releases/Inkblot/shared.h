@@ -50,6 +50,9 @@ struct SharedState {
     uint8_t  recLenIdx;          // Main knob in Record mode (kRecLengthBars)
     uint8_t  recStartIdx;        // X knob in Record mode (RecStart)
     uint8_t  overdubLevel;       // Y knob in Record mode, 0..7
+    uint8_t  saveState;          // SaveState: written by core 0 (request) and core 1
+    uint8_t  saveProgress;       // 0..100 while saving
+    uint8_t  loadedSave;         // a save was loaded at power-up
     uint8_t  overlay;            // knob overlay on the top row: 0 none,
                                  // 1 length, 2 start, 3 overdub
     uint32_t heldButtons;        // bit n: top row 0..7 (CC 91..98),
@@ -118,6 +121,10 @@ static inline uint32_t PackEvent(uint8_t type, uint8_t d1, uint8_t d2)
 // 0..5 = lanes A B C D G1 G2, 6 = STOP, 7 = UNDO
 #define SIDE_STOP 6
 #define SIDE_UNDO 7
+
+// Save to flash (DESIGN.md §9). Core 0 sets REQUESTED; core 1 takes it
+// to RUNNING, then OK or FAILED, and back to IDLE after showing the result.
+enum SaveState : uint8_t { SAVE_IDLE = 0, SAVE_REQUESTED, SAVE_RUNNING, SAVE_OK, SAVE_FAILED };
 static inline int SideIndexFromCC(int cc) { return 8 - cc / 10; }
 static inline int SideCC(int i)            { return (8 - i) * 10 + 9; }
 

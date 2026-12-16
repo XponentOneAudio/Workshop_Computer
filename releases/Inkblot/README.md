@@ -2,13 +2,14 @@
 
 A CV scene recorder and player for the Workshop Computer, played from a **Novation Launchpad X** and designed for the **Lumatic Visual Devices Rorschach** video synth. The full specification is in [DESIGN.md](DESIGN.md).
 
-> **Status: milestone 3 of 8 (recording) — built, not yet tested on hardware.** **Milestone 1 passed on hardware:** cold boots, hot-plugging the Launchpad and reboots all work, the outputs read 5.00 V ±0.01 V, the Launchpad runs stably at full brightness, and all the knobs and pads respond. **Milestone 2 passed on hardware:** the clock, scene launching and 64 built-in test scenes all work. Inputs now use the Computer's input calibration where present: a 5 V input read 4.94 V before this change.
+> **Status: milestone 4 of 8 (save to flash) — built; milestones 3 and 4 not yet tested on hardware.** **Milestone 1 passed on hardware:** cold boots, hot-plugging the Launchpad and reboots all work, the outputs read 5.00 V ±0.01 V, the Launchpad runs stably at full brightness, and all the knobs and pads respond. **Milestone 2 passed on hardware:** the clock, scene launching and 64 built-in test scenes all work. Inputs now use the Computer's input calibration where present: a 5 V input read 4.94 V before this change.
 >
 > | Build | What it's for |
 > |---|---|
 > | `UF2/inkblot_m1.uf2` | Hardware check: Launchpad, USB power, output voltages ([milestone 1](#milestone-1-hardware-check)) |
 > | `UF2/inkblot_m2.uf2` | Clock and scene player ([milestone 2](#milestone-2-clock-and-scene-player)) |
-> | `UF2/inkblot_m3.uf2` | Recording ([milestone 3](#milestone-3-recording)). Recordings are lost at power-off until milestone 4 adds saving. |
+> | `UF2/inkblot_m3.uf2` | Recording ([milestone 3](#milestone-3-recording)). Recordings are lost at power-off. |
+> | `UF2/inkblot_m4.uf2` | Recording plus save to flash ([milestone 4](#milestone-4-save-to-flash)). Use this one once you're happy with milestone 3. |
 
 The Launchpad driver (USB MIDI host, Programmer mode with retries and readback) is taken from [116_Butter_Knife](../116_Butter_Knife), which is proven on a Rev 1.1 Computer with a Launchpad X.
 
@@ -177,6 +178,35 @@ Recorded scenes are magenta. Lane A is still snapped to FORM patterns in recorde
 8. **Memory:** set length to 16 bars and record a few takes, watching the dim pads go dark and the logo change colour.
 9. **Glitches:** any stutter in the outputs or sluggish Launchpad while recording. Recording adds the most work to the 48 kHz loop so far.
 
+## Milestone 4: save to flash
+
+Push the switch **Down** and let go to save every scene, every recording and the settings to flash. Playback and the outputs keep running while it saves.
+
+| What you see | Meaning |
+|---|---|
+| Cyan bar filling the top row of the grid, logo flashing cyan, Computer LEDs chasing | Saving (about 2–3 s the first time, quicker after that) |
+| Top row and logo green, all six Computer LEDs on | Saved and checked |
+| Top row and logo flashing red, Computer LEDs blinking | The save failed. Your previous save is untouched. |
+
+- **Saving and clearing:** Down + pad still clears a scene. A Down press used to clear something doesn't save when you let go.
+- **Saving during a take:** if a take is recording, the save waits for it to finish, so the save includes it. An armed take that hasn't started yet is cancelled.
+- **Locked while saving:** arming, clearing, undo and factory reset are ignored until the save finishes. Launching scenes, knobs and the clock all keep working.
+- **At power-up** the last save loads automatically. Settings row 2 (from the bottom), pad 2 is green if a save was loaded.
+- **What's saved:** all 64 scenes and recordings, the internal tempo, and the Settings view choices (clock, quantise, Pulse In 1 role, brightness), plus which lanes are armed. Mutes, the playing scene and the knob positions aren't saved. Undo history is lost at power-off.
+- **Safe against power cuts:** saves alternate between two areas of flash, and the newest one only counts once it's completely written and its checksum reads back correctly. If power fails mid-save, the card loads the previous save.
+- **Factory reset:** in Settings, hold **Shift** (Capture MIDI) and press row 2 (from the bottom), pad 1. The scenes go back to the built-in test scenes and the settings to defaults. Flash isn't touched until you save, so power-cycling without saving brings your last save back.
+
+Each save is about 154 KB, and only the parts that changed since that area was last written are rewritten.
+
+### Tests to try
+
+1. **Round trip:** record a couple of takes, change the tempo and a setting, save, power off and on. Everything should come back, and Settings row 2 pad 2 should be green.
+2. **Save while playing:** save with a scene playing into the Rorschach. Watch for any glitch on the outputs or the picture, and for the Launchpad freezing. The Launchpad's LEDs may pause briefly between sectors.
+3. **Clear without saving:** hold Down, press a pad to clear it, let go. It should clear and not save.
+4. **Save at the end of a take:** start a free-length take, then flick the switch to Middle and push Down. The save should start once the take ends.
+5. **Factory reset:** factory reset, then power-cycle without saving. Your save should come back.
+6. **Power cut (optional):** pull the power in the middle of a save. At power-up the previous save should load.
+
 ## Building
 
 ```sh
@@ -191,6 +221,7 @@ Desktop tests for the clock, lane engines, pool and recorder (no hardware needed
 cd tests
 g++ -std=c++17 -I.. clock_engine_test.cpp ../engine.cpp ../scenes.cpp ../pool.cpp -o t && ./t
 g++ -std=c++17 -I.. recorder_test.cpp ../recorder.cpp ../pool.cpp ../engine.cpp ../scenes.cpp -o r && ./r
+g++ -std=c++17 -DINKBLOT_HOST_TEST -I.. storage_test.cpp ../storage.cpp ../recorder.cpp ../pool.cpp ../engine.cpp ../scenes.cpp -o s && ./s
 ```
 
 ## Licence

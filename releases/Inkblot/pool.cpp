@@ -17,6 +17,57 @@ void PoolInit()
 
 uint16_t PoolFreeBlocks() { return sFreeCount; }
 
+uint8_t*  PoolData() { return &sData[0][0]; }
+uint16_t* PoolNext() { return sNext; }
+
+static uint8_t sClaimed[(POOL_BLOCKS + 7) / 8];
+
+static inline bool Claimed(uint16_t b) { return (sClaimed[b >> 3] >> (b & 7)) & 1u; }
+
+void PoolRebuildBegin()
+{
+    for (unsigned i = 0; i < sizeof sClaimed; i++) sClaimed[i] = 0;
+}
+
+static inline void SetClaimed(uint16_t b, bool on)
+{
+    if (on) sClaimed[b >> 3] |= (uint8_t)(1u << (b & 7));
+    else    sClaimed[b >> 3] &= (uint8_t)~(1u << (b & 7));
+}
+
+bool PoolClaimChain(uint16_t head)
+{
+    // Mark as we go: a block that is out of range, already claimed by
+    // another chain, or seen earlier in this one (a loop) fails the chain,
+    // and the marks made so far are undone.
+    uint32_t n = 0;
+    bool ok = true;
+    for (uint16_t b = head; b != POOL_NONE; b = sNext[b]) {
+        if (b >= POOL_BLOCKS || Claimed(b)) { ok = false; break; }
+        SetClaimed(b, true);
+        n++;
+    }
+    if (!ok) {
+        uint16_t b = head;
+        for (uint32_t i = 0; i < n; i++) { SetClaimed(b, false); b = sNext[b]; }
+    }
+    return ok;
+}
+
+void PoolRebuildEnd()
+{
+    sFreeHead = POOL_NONE;
+    uint16_t count = 0;
+    for (int i = POOL_BLOCKS - 1; i >= 0; i--) {
+        if (Claimed((uint16_t)i)) continue;
+        sNext[i] = sFreeHead;
+        sFreeHead = (uint16_t)i;
+        count++;
+    }
+    sFreeCount = count;
+    PoolTouch();
+}
+
 static uint16_t Alloc()
 {
     uint16_t b = sFreeHead;

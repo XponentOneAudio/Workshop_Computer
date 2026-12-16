@@ -36,6 +36,16 @@ void Recorder::RequestStop(uint32_t tickNow)
     stopRequested = true;
 }
 
+void Recorder::Reset()
+{
+    for (int l = 0; l < NUM_LANES; l++) writer[l].Reset();
+    state = RS_IDLE;
+    scene = -1;
+    undoValid = false;
+    undoScene = -1;
+    poolFull = false;
+}
+
 void Recorder::Abort()
 {
     FreeWriters();

@@ -21,6 +21,7 @@
 // same note/CC back on channel 1 with the palette colour as the value.
 
 #include "launchpad.h"
+#include "storage.h"
 #include "shared.h"
 #include "scenes.h"
 
@@ -460,6 +461,10 @@ static void RenderSettings(void)
     // Row 1: calibration status (information only). Pad 7 = CV Outs,
     // pad 8 = inputs: green = calibration data found, red = none.
     SettingRow(1, 0, -1, C_OFF);
+    // Pad 1: factory reset (needs Shift). Red while Shift is held.
+    SetPad(0, 1, gS.shift ? C_RED : C_RED_DIM);
+    // Pad 2: was a save loaded at power-up? (green yes, off no)
+    SetPad(1, 1, gS.loadedSave ? C_GREEN_DIM : C_OFF);
     SetPad(6, 1, gS.cvOutsCalibrated ? C_GREEN : C_RED);
     SetPad(7, 1, gS.inputsCalibrated ? C_GREEN : C_RED);
     // Row 0: Launchpad brightness, shown as a bar
@@ -475,6 +480,20 @@ static void Render(void)
 {
     if (gS.view == VIEW_SETTINGS) RenderSettings();
     else RenderScenes();
+
+    // Saving: a cyan progress bar across the top row of the grid, then
+    // green (saved) or red (failed).
+    const uint8_t ss = gS.saveState;
+    if (ss != SAVE_IDLE) {
+        int n = (gS.saveProgress * 8 + 99) / 100;
+        for (int x = 0; x < 8; x++) {
+            uint8_t c = C_OFF;
+            if (ss == SAVE_OK)          c = C_GREEN;
+            else if (ss == SAVE_FAILED) c = ((s_nowMs / 125) & 1) ? (uint8_t)C_RED : (uint8_t)C_OFF;
+            else                        c = x < n ? (uint8_t)C_CYAN : (uint8_t)C_CYAN_DIM;
+            SetPad(x, 7, c);
+        }
+    }
 
     const uint32_t btn = gS.heldButtons;
 
@@ -507,7 +526,10 @@ static void Render(void)
     // slow red blink = external clock stopped (frozen). Orange blinking
     // fast = still waiting for Programmer mode.
     uint8_t logo;
-    if (!gS.lpProgrammer)                   logo = ((s_nowMs / 250) & 1) ? C_ORANGE : C_OFF;
+    if (ss == SAVE_REQUESTED || ss == SAVE_RUNNING) logo = ((s_nowMs / 100) & 1) ? C_CYAN : C_OFF;
+    else if (ss == SAVE_OK)                 logo = C_GREEN;
+    else if (ss == SAVE_FAILED)             logo = ((s_nowMs / 125) & 1) ? C_RED : C_OFF;
+    else if (!gS.lpProgrammer)                   logo = ((s_nowMs / 250) & 1) ? C_ORANGE : C_OFF;
     else if (gS.clockState == CLK_FROZEN)   logo = ((s_nowMs / 500) & 1) ? C_RED : C_OFF;
     else if (gS.clockState == CLK_EXTERNAL) logo = gS.beatTick < 12 ? C_ORANGE : C_ORANGE_DIM;
     else if (gS.recordMode) {
@@ -520,6 +542,29 @@ static void Render(void)
     }
     else                                    logo = gS.beatTick < 12 ? C_WHITE : C_DIM;
     s_want[LOGO_LED] = logo;
+}
+
+// Core 1's side of saving (DESIGN.md §9.3). Core 0 sets SAVE_REQUESTED
+// once the scenes are safe to read; the result shows for 1.5 s.
+static void ServiceSave(uint32_t nowUs)
+{
+    static uint32_t doneUs;
+    uint8_t st = gS.saveState;
+    if (st == SAVE_REQUESTED) {
+        __dmb();
+        StorageBeginSave();
+        gS.saveState = SAVE_RUNNING;
+    } else if (st == SAVE_RUNNING) {
+        int r = StorageStep();
+        gS.saveProgress = StorageProgress();
+        if (r != 0) {
+            gS.saveProgress = 100;
+            gS.saveState = r > 0 ? SAVE_OK : SAVE_FAILED;
+            doneUs = nowUs;
+        }
+    } else if (st == SAVE_OK || st == SAVE_FAILED) {
+        if (nowUs - doneUs > 1500000u) gS.saveState = SAVE_IDLE;
+    }
 }
 
 static void SendLedChanges(void)
@@ -581,6 +626,9 @@ void LaunchpadCore1Main(void)
 
         uint32_t now = time_us_32();
         s_nowMs = now / 1000;
+
+        // Save to flash: one sector per pass, so USB keeps being serviced.
+        ServiceSave(now);
 
         if (s_connected) {
             uint32_t since = now - connectTime;

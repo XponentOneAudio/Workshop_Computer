@@ -50,6 +50,9 @@ public:
 
     // Throw the take away (used when the scene is cleared mid-take).
     void Abort();
+    // Forget everything (factory reset): the pool is re-initialised by the
+    // caller, so nothing is freed here.
+    void Reset();
 
     // Call every sample. mv[4] = calibrated inputs A-D in mV, gates[2] =
     // G1/G2 sources. Returns true on the sample a take starts, so the

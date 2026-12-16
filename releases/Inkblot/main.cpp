@@ -1,7 +1,7 @@
 // Inkblot — Launchpad X CV scene player/recorder for the Workshop Computer
 // (designed for the Lumatic Visual Devices Rorschach video synth)
 //
-// MILESTONE 3: recording. See README.md.
+// MILESTONE 4: save to flash. See README.md.
 // The full card is specified in DESIGN.md.
 //
 // Core 0: ProcessSample at 48 kHz — panel, Launchpad events, clock,
@@ -16,6 +16,7 @@
 #include "engine.h"
 #include "pool.h"
 #include "recorder.h"
+#include "storage.h"
 
 #include "pico/multicore.h"
 
@@ -55,15 +56,11 @@ public:
         memset((void*)&gS, 0, sizeof(gS));
         gS.playing = -1;
         gS.queued = -1;
-        gS.quantise = Q_BAR;
-        gS.armMask = 0x1F;                          // A B C D G1 (not G2)
         gS.recLenIdx = 2;                           // 2 bars
         gS.recStartIdx = RST_BAR;
-        gS.tempoPreset = 5;                         // 120 BPM
-        gS.brightness = DEFAULT_BRIGHTNESS_LEVEL;
         gS.cvOutsCalibrated = CVOutsCalibrated();
         gS.inputsCalibrated = InputsCalibrated();
-        SyncClockSettings();
+        DefaultSettings();
     }
 
 protected:
@@ -83,7 +80,13 @@ protected:
         bool rec = (sw == Switch::Up);
         if (gS.recordMode && !rec) LeaveRecord();
         gS.recordMode = rec;
-        gS.downHeld = (sw == Switch::Down);
+        // Down is momentary: a press on its own saves (on release). A press
+        // used for Down + pad (clear) doesn't.
+        bool down = (sw == Switch::Down);
+        if (down && !gS.downHeld) downUsed = false;
+        if (!down && gS.downHeld && !downUsed) savePending = true;
+        gS.downHeld = down;
+        ServiceSave();
 
         clock.Process(PulseIn2RisingEdge(), Connected(Input::Pulse2));
         const uint32_t ticks = clock.Ticks();
@@ -158,6 +161,11 @@ private:
     int32_t  lastKnob[3] = {-1, -1, -1};
     uint32_t overlayTimer = 0;
 
+    // Saving
+    bool     downUsed = false;
+    bool     savePending = false;
+    uint32_t ledTimer = 0;
+
     // Playback of recorded lanes
     ChainReader reader[NUM_LANES];
     GateCursor  cursor[2];
@@ -229,7 +237,7 @@ private:
                 }
             } else if (side == SIDE_STOP) {
                 Stop();
-            } else if (side == SIDE_UNDO) {
+            } else if (side == SIDE_UNDO && !SaveBusy()) {
                 int sc = recorder.Undo();
                 if (sc >= 0 && sc == gS.playing && !gScenes[sc].used) Stop();
                 gS.canUndo = recorder.CanUndo();
@@ -254,12 +262,99 @@ private:
             gS.tempoPreset = (int8_t)x;
             clock.SetBpm10(kTempoPresets[x] * 10u);
             break;
+        case 1:
+            // Shift + pad 1: factory reset (RAM only until you save)
+            if (x == 0 && gS.shift) FactoryReset();
+            break;
         case 0: gS.brightness = (uint8_t)x; break;
         default: break;
         }
         SyncClockSettings();
     }
 
+    // ── Save to flash (DESIGN.md §9) ─────────────────────────────────
+    bool SaveBusy() const
+    {
+        return gS.saveState == SAVE_REQUESTED || gS.saveState == SAVE_RUNNING;
+    }
+
+    void ServiceSave()
+    {
+        if (!savePending) return;
+        if (SaveBusy()) { savePending = false; return; }   // already saving
+        // An armed take that hasn't started is cancelled; a take in progress
+        // is allowed to finish first, so the save includes it.
+        if (recorder.state == RS_ARMED) recorder.Abort();
+        if (recorder.state != RS_IDLE) return;
+        CollectSettings(gSaveSettings);
+        __dmb();
+        gS.saveProgress = 0;
+        gS.saveState = SAVE_REQUESTED;
+        savePending = false;
+    }
+
+    void CollectSettings(SavedSettings& g)
+    {
+        memset(&g, 0, sizeof g);
+        g.bpm10 = (uint16_t)clock.Bpm10();
+        g.clockSource = gS.clockSource;
+        g.ppqnIdx = gS.ppqnIdx;
+        g.quantise = gS.quantise;
+        g.tracking = gS.tracking;
+        g.stopMode = gS.stopMode;
+        g.pulse1Role = gS.pulse1Role;
+        g.tempoPreset = gS.tempoPreset;
+        g.brightness = gS.brightness;
+        g.armMask = gS.armMask;
+    }
+
+    void DefaultSettings()
+    {
+        gS.clockSource = CS_AUTO;
+        gS.ppqnIdx = 0;
+        gS.quantise = Q_BAR;
+        gS.tracking = TR_TIGHT;
+        gS.stopMode = SM_HANDBACK;
+        gS.pulse1Role = 0;
+        gS.armMask = 0x1F;                          // A B C D G1 (not G2)
+        gS.tempoPreset = 5;                         // 120 BPM
+        gS.brightness = DEFAULT_BRIGHTNESS_LEVEL;
+        clock.SetBpm10(kTempoPresets[5] * 10u);
+        SyncClockSettings();
+    }
+
+    void FactoryReset()
+    {
+        if (SaveBusy() || recorder.state != RS_IDLE) return;
+        Stop();
+        recorder.Reset();
+        PoolInit();
+        BuildTestScenes();
+        PoolTouch();
+        DefaultSettings();
+        gS.canUndo = 0;
+        gS.review = 0;
+    }
+
+public:
+    // At power-up, after StorageLoad: use the saved settings, within range.
+    void ApplySaved(const SavedSettings& g)
+    {
+        gS.clockSource = g.clockSource <= CS_EXTERNAL ? g.clockSource : (uint8_t)CS_AUTO;
+        gS.ppqnIdx = g.ppqnIdx < sizeof(kPpqnOptions) ? g.ppqnIdx : 0;
+        gS.quantise = g.quantise < Q_COUNT ? g.quantise : (uint8_t)Q_BAR;
+        gS.tracking = g.tracking ? 1 : 0;
+        gS.stopMode = g.stopMode ? 1 : 0;
+        gS.pulse1Role = g.pulse1Role <= 2 ? g.pulse1Role : 0;
+        gS.tempoPreset = (g.tempoPreset >= 0 && g.tempoPreset < NUM_TEMPO_PRESETS) ? g.tempoPreset : -1;
+        gS.brightness = g.brightness & 7;
+        gS.armMask = g.armMask & 0x3F;
+        if (g.bpm10 >= 200 && g.bpm10 <= 3000) clock.SetBpm10(g.bpm10);
+        gS.loadedSave = 1;
+        SyncClockSettings();
+    }
+
+private:
     void SyncClockSettings()
     {
         if (clock.sourceSetting != gS.clockSource) clock.SetSource(gS.clockSource);
@@ -380,6 +475,7 @@ private:
     // ── Recording (DESIGN.md §7) ─────────────────────────────────────
     void RecordPad(int s)
     {
+        if (SaveBusy()) return;                       // scenes are frozen while saving
         if (recorder.state == RS_RECORDING) {
             // The recording pad stops the take; other pads write G2 gates.
             if (s == recorder.scene) recorder.RequestStop(clock.Ticks());
@@ -419,6 +515,8 @@ private:
 
     void ClearPad(int s)
     {
+        downUsed = true;
+        if (SaveBusy()) return;
         recorder.Clear(s);
         if (gS.playing == s) Stop();
         if (gS.queued == s) gS.queued = -1;
@@ -604,11 +702,24 @@ private:
         PulseOut2(gate[1]);             // G2 -> H-MIRROR
         gS.gates = (uint8_t)((gate[0] ? 1 : 0) | (gate[1] ? 2 : 0));
 
-        // Computer LEDs mirror the six lanes (DESIGN.md §3).
-        for (int i = 0; i < NUM_CV_LANES; i++)
-            LedBrightness(i, (uint16_t)(out[i] * 4095 / OUT_MAX_MV));
-        LedOn(4, gate[0]);
-        LedOn(5, gate[1]);
+        // Computer LEDs mirror the six lanes (DESIGN.md §3), except while
+        // saving: a chase, then all on (saved) or all blinking (failed).
+        ledTimer++;
+        uint8_t ss = gS.saveState;
+        if (ss == SAVE_REQUESTED || ss == SAVE_RUNNING) {
+            int lit = (int)((ledTimer / (SAMPLE_RATE / 12)) % 6);
+            for (int i = 0; i < 6; i++) LedOn(i, i == lit);
+        } else if (ss == SAVE_OK) {
+            for (int i = 0; i < 6; i++) LedOn(i, true);
+        } else if (ss == SAVE_FAILED) {
+            bool on = (ledTimer / (SAMPLE_RATE / 8)) & 1;
+            for (int i = 0; i < 6; i++) LedOn(i, on);
+        } else {
+            for (int i = 0; i < NUM_CV_LANES; i++)
+                LedBrightness(i, (uint16_t)(out[i] * 4095 / OUT_MAX_MV));
+            LedOn(4, gate[0]);
+            LedOn(5, gate[1]);
+        }
     }
 };
 
@@ -628,6 +739,10 @@ int main()
     // static, not a local: core 0's stack is small (see Butter Knife).
     static Inkblot card;
     card.EnableNormalisationProbe();   // unplugging the clock hands back at once
+
+    // Load the last save, if there is one; otherwise the factory scenes stay.
+    static SavedSettings saved;
+    if (StorageLoad(saved)) card.ApplySaved(saved);
 
     multicore_launch_core1(core1_entry);
     card.Run();

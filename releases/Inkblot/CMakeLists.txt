@@ -13,6 +13,7 @@ add_executable(inkblot
     engine.cpp
     pool.cpp
     recorder.cpp
+    storage.cpp
 )
 
 target_compile_options(inkblot PRIVATE -Wdouble-promotion -Wfloat-conversion -Wall -Wextra -O2)

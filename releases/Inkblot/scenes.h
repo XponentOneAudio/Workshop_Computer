@@ -19,7 +19,7 @@
 #define FORM_BAND_MV    200    // 5000 / 25 (until FORM calibration exists)
 
 enum LaneMode : uint8_t {
-    LM_OFF = 0, LM_REC, LM_SEQ, LM_LFO, LM_RND, LM_HOLD, LM_THRU,
+    LM_OFF = 0, LM_REC, LM_SEQ, LM_LFO, LM_RND, LM_HOLD, LM_THRU, LM_COUNT
 };
 
 enum Shape : uint8_t {
