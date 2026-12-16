@@ -11,6 +11,8 @@ add_executable(inkblot
     launchpad.cpp
     scenes.cpp
     engine.cpp
+    pool.cpp
+    recorder.cpp
 )
 
 target_compile_options(inkblot PRIVATE -Wdouble-promotion -Wfloat-conversion -Wall -Wextra -O2)
@@ -39,3 +41,7 @@ pico_set_binary_type(inkblot copy_to_ram)
 pico_enable_stdio_usb(inkblot 0)
 pico_enable_stdio_uart(inkblot 0)
 pico_add_extra_outputs(inkblot)
+
+# ComputerCard's LED setup trips a GCC -Warray-bounds false positive once
+# the constructor is inlined (PWM slice numbers are always 0-7 on RP2040).
+set_source_files_properties(main.cpp PROPERTIES COMPILE_OPTIONS "-Wno-array-bounds")

@@ -10,6 +10,7 @@
 // Rows (top to bottom) are families; columns are variations.
 
 #include "scenes.h"
+#include "pool.h"
 
 #include <string.h>
 
@@ -52,13 +53,25 @@ static const uint8_t kBarsByColumn[8] = {1, 2, 4, 2, 1, 2, 4, 2};
 static const uint16_t BAR  = TICKS_PER_BAR;
 static const uint16_t QUARTER_TURN = 16384;   // 90 degrees
 
+void ClearScene(Scene& sc)
+{
+    memset(&sc, 0, sizeof(sc));
+    sc.lengthTicks = 4 * TICKS_PER_BAR;
+    for (int i = 0; i < NUM_LANES; i++) sc.lane[i].data = POOL_NONE;
+    sc.lane[0].outType = OT_FORM;   // lane A drives FORM in the recommended patch
+}
+
+// Factory layout: the top four rows hold demo scenes (Orbit, Lissajous,
+// Drift, Forms); the bottom four rows are empty, ready for recording.
+static const int8_t kFactoryFamily[8] = {0, 1, 4, 7, -1, -1, -1, -1};
+
 void BuildTestScenes()
 {
-    memset(gScenes, 0, sizeof(gScenes));
-
     for (int s = 0; s < NUM_SCENES; s++) {
         Scene& sc = gScenes[s];
-        const int row = s / 8, c = s % 8;
+        ClearScene(sc);
+        const int row = kFactoryFamily[s / 8], c = s % 8;
+        if (row < 0) continue;
         Lane* L = sc.lane;
 
         sc.lengthTicks = 4 * BAR;

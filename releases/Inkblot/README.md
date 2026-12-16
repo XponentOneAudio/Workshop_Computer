@@ -2,12 +2,13 @@
 
 A CV scene recorder and player for the Workshop Computer, played from a **Novation Launchpad X** and designed for the **Lumatic Visual Devices Rorschach** video synth. The full specification is in [DESIGN.md](DESIGN.md).
 
-> **Status: milestone 2 of 8.** **Milestone 1 passed on hardware:** cold boots, hot-plugging the Launchpad and reboots all work, the outputs read 5.00 V ±0.01 V, the Launchpad runs stably at full brightness, and all the knobs and pads respond. **Milestone 2 passed on hardware:** the clock, scene launching and 64 built-in test scenes all work. Inputs now use the Computer's input calibration where present: a 5 V input read 4.94 V before this change.
+> **Status: milestone 3 of 8 (recording) — built, not yet tested on hardware.** **Milestone 1 passed on hardware:** cold boots, hot-plugging the Launchpad and reboots all work, the outputs read 5.00 V ±0.01 V, the Launchpad runs stably at full brightness, and all the knobs and pads respond. **Milestone 2 passed on hardware:** the clock, scene launching and 64 built-in test scenes all work. Inputs now use the Computer's input calibration where present: a 5 V input read 4.94 V before this change.
 >
 > | Build | What it's for |
 > |---|---|
 > | `UF2/inkblot_m1.uf2` | Hardware check: Launchpad, USB power, output voltages ([milestone 1](#milestone-1-hardware-check)) |
 > | `UF2/inkblot_m2.uf2` | Clock and scene player ([milestone 2](#milestone-2-clock-and-scene-player)) |
+> | `UF2/inkblot_m3.uf2` | Recording ([milestone 3](#milestone-3-recording)). Recordings are lost at power-off until milestone 4 adds saving. |
 
 The Launchpad driver (USB MIDI host, Programmer mode with retries and readback) is taken from [116_Butter_Knife](../116_Butter_Knife), which is proven on a Rev 1.1 Computer with a Launchpad X.
 
@@ -122,6 +123,60 @@ Patch an LFO into Pulse In 2. Each cycle is one beat (with 1 pulse per beat set)
 4. Clock from Eurorack 16th-note gates with 4 pulses per beat and Smooth tracking.
 5. Try the row 8 Forms scenes and check that each FORM step lands cleanly on a pattern. Tell me if any pattern boundaries look wrong: FORM calibration (milestone 7) will fix uneven bands.
 
+## Milestone 3: recording
+
+Milestone 3 adds Record mode. Everything from milestone 2 still works in Play mode, with three changes:
+
+- **Grid layout:** only the top four rows hold test scenes now (Orbit, Lissajous, Drift, Forms). The bottom four rows start empty, ready to record into.
+- **Switch Up** is Record mode instead of Thru.
+- **Switch Down** no longer lights the power test. Hold it and press a pad to clear that scene. Down on its own becomes Save in milestone 4.
+
+What gets recorded:
+
+| Lane | Recorded from |
+|---|---|
+| A, B | Audio In 1, Audio In 2 |
+| C, D | CV In 1, CV In 2 |
+| G1 | Pulse In 1 |
+| G2 | The Launchpad: hold any pad other than the one recording |
+
+CV is stored at the clock's resolution (48 steps per beat, 12-bit, 0–5 V), so a take speeds up and slows down with the clock and the Main knob like any other scene. Gates keep their exact edges.
+
+### Record mode (switch Up)
+
+| Control | Action |
+|---|---|
+| **Empty pad** (lit dim) | Arm a take into that scene. It flashes red while armed and goes solid red while recording. |
+| **Recorded or test pad** | Arm a take over it: it replaces the scene, or overdubs it if the Y knob is up. |
+| **The red pad, again** | Armed: cancel. Recording: stop at the nearest beat. |
+| **Right column A–G2** | Arm or disarm each lane (red = armed). Default: A–D and G1. Unarmed lanes keep playing the scene. |
+| **Right column 7 (STOP)** | Stop playback |
+| **Right column 8 (UNDO)** | Undo the last take or clear. Press again to redo. Lit green when there's something to undo. |
+| **Main knob** | Take length: free, 1, 2, 4, 8 or 16 bars. Free records until you press the pad again. |
+| **X knob** | When the take starts: immediately, next beat, next bar, or the next gate on Pulse In 1 |
+| **Y knob** | Overdub. Fully down = replace. Turning up keeps more of the old take (about 10 % to 90 %), mixed with the new input. Gates are combined. Overdub keeps the scene's length. |
+| **Logo** | Recording memory in use: green under 75 %, orange to 95 %, red above |
+
+While you turn a knob, the top row of the grid shows its setting for about 1.5 seconds: red for length, orange for start, magenta for overdub.
+
+**Monitoring:** while armed or recording, armed lanes pass their inputs straight through, so you see what you're recording. When a take finishes, the scene restarts from its beginning and every lane plays the take back. Arming another take, or changing which lanes are armed, goes back to monitoring.
+
+**Memory:** empty pads stay lit dim only while there's room for a take of the current length on the armed lanes. As memory fills they go dark, so the grid shows how many takes still fit. There's about 144 KB, roughly 120 bars of all four CV lanes at any tempo, shared by all scenes. If memory runs out mid-take, the take ends at the last whole beat. If needed, the undo copy is freed first.
+
+Recorded scenes are magenta. Lane A is still snapped to FORM patterns in recorded scenes.
+
+### Tests to try
+
+1. **Basic take:** set length to 2 bars and start to next bar. Arm an empty pad, wiggle a Workshop knob or LFO into Audio In 1, and check the Rorschach plays it back in time when the take ends.
+2. **Free length:** set length to free, arm, then press the pad again to stop. The loop should end on the nearest beat.
+3. **Gates:** record Pulse In 1 into G1. Then hold other pads during a take to record G2 (Pulse Out 2, H-MIRROR).
+4. **Overdub:** turn Y up and record again over the same pad. The old take should fade, but stay, under the new one.
+5. **Undo, redo and clear:** undo a take, redo it, then hold the switch down and press the pad to clear it, then undo the clear.
+6. **Speed:** in Play mode, sweep the Main knob over a recorded scene, including reverse.
+7. **Start on gate:** set X fully up and check that the take starts on the next Pulse In 1 gate.
+8. **Memory:** set length to 16 bars and record a few takes, watching the dim pads go dark and the logo change colour.
+9. **Glitches:** any stutter in the outputs or sluggish Launchpad while recording. Recording adds the most work to the 48 kHz loop so far.
+
 ## Building
 
 ```sh
@@ -130,10 +185,12 @@ cmake .. -DPICO_SDK_PATH=/path/to/pico-sdk   # Pico SDK 2.2.0 with its bundled T
 make
 ```
 
-Desktop tests for the clock and lane engines (no hardware needed):
+Desktop tests for the clock, lane engines, pool and recorder (no hardware needed):
 
 ```sh
-cd tests && g++ -std=c++17 -I.. clock_engine_test.cpp ../engine.cpp ../scenes.cpp -o t && ./t
+cd tests
+g++ -std=c++17 -I.. clock_engine_test.cpp ../engine.cpp ../scenes.cpp ../pool.cpp -o t && ./t
+g++ -std=c++17 -I.. recorder_test.cpp ../recorder.cpp ../pool.cpp ../engine.cpp ../scenes.cpp -o r && ./r
 ```
 
 ## Licence

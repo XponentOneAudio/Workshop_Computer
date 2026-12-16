@@ -13,6 +13,7 @@
 #define NUM_SCENES      64
 #define NUM_LANES       6      // A B C D (CV), G1 G2 (gate)
 #define NUM_CV_LANES    4
+#define FAMILY_RECORDED 8
 
 #define FORM_PATTERNS   25     // Rorschach FORM: 25 patterns over 0-5 V
 #define FORM_BAND_MV    200    // 5000 / 25 (until FORM calibration exists)
@@ -37,11 +38,19 @@ struct Lane {
     uint16_t phase;       // LFO: start phase, 0..65535 = 0..360 degrees
     int16_t  offsetMv;    // centre (LFO) or value (HOLD), in mV
     int16_t  ampMv;       // LFO: half the peak-to-peak swing, in mV
+    // REC lanes (milestone 3). For REC, offsetMv holds the take's average,
+    // the centre that Depth scales around.
+    uint16_t data;        // pool chain head (POOL_NONE = no data)
+    uint16_t recLen;      // length of the recording in ticks
+    uint16_t edges;       // gate lanes: number of edges stored
 };
+
+#define MAX_GATE_EDGES 1024
 
 struct Scene {
     uint16_t lengthTicks; // loop length
-    uint8_t  family;      // colour group on the Launchpad (0..7)
+    uint8_t  family;      // colour group on the Launchpad (0..7 test families,
+                          // FAMILY_RECORDED once a take is recorded)
     uint8_t  used;        // has content
     Lane     lane[NUM_LANES];
 };
@@ -62,4 +71,5 @@ static inline int SceneFromPad(int x, int y) { return (7 - y) * 8 + x; }
 static inline int ScenePadX(int s)           { return s % 8; }
 static inline int ScenePadY(int s)           { return 7 - s / 8; }
 
-void BuildTestScenes();
+void BuildTestScenes();          // factory layout: demo scenes in the top 4 rows
+void ClearScene(Scene& sc);      // empty scene, no pool data (caller frees chains)

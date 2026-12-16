@@ -427,7 +427,7 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 
 1. **Hello Launchpad.** Start from Butter Knife's driver, CMake and storage; the grid echoes presses; Programmer mode readback works. *Check USB power with all 81 LEDs lit.*
 2. **Clock + test playback.** Internal and external clock, launch quantise, hard-coded LFO scenes on all 4 CV outs and 2 gates. Measure the Audio Out voltage scale.
-3. **Recording.** Pool allocator, tick averaging, gate edges, record start/stop/length, lane arming, overdub.
+3. **Recording.** Pool allocator, tick averaging, gate edges, record start/stop/length, lane arming, overdub. *Built; awaiting hardware test. Implementation notes: armed lanes monitor their inputs until a take ends; G2 is recorded from held Launchpad pads; Down + pad clears a scene; side button 8 is Undo/Redo; the bottom four rows of the factory grid are left empty for recordings. The input trim was dropped: the module will be calibrated instead.*
 4. **Persistence.** A/B slots, CRC, save while playing, factory reset.
 5. **Play macros.** Speed, depth, loop window, shift layer, per-lane targeting, pickup.
 6. **Lane modes.** SEQ, LFO, RND, HOLD, THRU, plus the Lane Edit view.

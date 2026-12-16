@@ -37,8 +37,21 @@ struct SharedState {
     uint8_t  mutes;              // bit per lane (A B C D G1 G2)
     uint8_t  gates;              // bit 0 = G1 output high, bit 1 = G2
     uint8_t  shift;              // Capture MIDI held
-    uint8_t  thru;               // switch up: outputs follow inputs
-    uint8_t  powerTest;          // switch held down: light every LED
+    uint8_t  recordMode;         // switch up
+    uint8_t  downHeld;           // switch held down (Down + pad = clear)
+    uint8_t  review;             // a take just finished: all lanes play back
+    uint8_t  armMask;            // lanes armed for recording (bit per lane)
+    uint8_t  recState;           // RecState (recorder.h)
+    int8_t   recScene;           // scene being armed / recorded
+    uint8_t  canUndo;
+    uint8_t  poolFull;           // the last take was cut short by memory
+    uint8_t  poolPercent;        // recording memory in use, 0..100
+    uint8_t  capacity;           // more takes of the current length that fit
+    uint8_t  recLenIdx;          // Main knob in Record mode (kRecLengthBars)
+    uint8_t  recStartIdx;        // X knob in Record mode (RecStart)
+    uint8_t  overdubLevel;       // Y knob in Record mode, 0..7
+    uint8_t  overlay;            // knob overlay on the top row: 0 none,
+                                 // 1 length, 2 start, 3 overdub
     uint32_t heldButtons;        // bit n: top row 0..7 (CC 91..98),
                                  //        side 8..15 (CC 89..19, top first)
     uint64_t heldPads;           // bit (y*8 + x) set while that pad is held
@@ -102,8 +115,9 @@ static inline uint32_t PackEvent(uint8_t type, uint8_t d1, uint8_t d2)
 #define LOGO_LED    99
 
 // Side buttons, top (index 0) to bottom (index 7): CC 89, 79, ... 19
-// 0..5 = lanes A B C D G1 G2, 6 = STOP, 7 = UNDO (milestone 3)
+// 0..5 = lanes A B C D G1 G2, 6 = STOP, 7 = UNDO
 #define SIDE_STOP 6
+#define SIDE_UNDO 7
 static inline int SideIndexFromCC(int cc) { return 8 - cc / 10; }
 static inline int SideCC(int i)            { return (8 - i) * 10 + 9; }
 

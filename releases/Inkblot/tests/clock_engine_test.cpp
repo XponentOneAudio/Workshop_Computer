@@ -87,8 +87,9 @@ int main()
         int32_t v = EvalCvLane(sc.lane[2], 8, 2, p, 100); if (v < mn) mn = v; if (v > mx) mx = v; }
       printf("lissajous H range %d..%d mV (expect ~700..4300)\n", mn, mx);
       CHECK(mn > 600 && mx < 4400, "lfo range");
-      const Scene& g = gScenes[40]; // row 5 strobe: G1 every beat width 20 %
-      for (uint32_t p = 0; p < 48 * 256u; p++) highs += EvalGateLane(g.lane[4], p);
+      Lane g = {}; g.mode = LM_LFO; g.shape = SH_SQUARE;   // G1 every beat, width 20 %
+      g.cycleTicks = TICKS_PER_BEAT; g.width = 20;
+      for (uint32_t p = 0; p < 48 * 256u; p++) highs += EvalGateLane(g, p);
       printf("gate duty %.1f %% (expect 20)\n", 100.0 * highs / (48 * 256));
       CHECK(abs(highs - 48 * 256 / 5) < 300, "gate width");
       // FORM quantise

@@ -375,13 +375,19 @@ static inline void SetPad(int x, int y, uint8_t colour)   // x, y 0-based, y = 0
 }
 
 // Colour per scene family (row of test scenes), dim and bright.
-static const uint8_t kFamDim[8]    = {C_RED_DIM, C_ORANGE_DIM, C_YELLOW_DIM, C_GREEN_DIM,
-                                      C_CYAN_DIM, C_BLUE_DIM, C_PURPLE_DIM, C_PINK_DIM};
-static const uint8_t kFamBright[8] = {C_RED, C_ORANGE, C_YELLOW, C_GREEN,
-                                      C_CYAN, C_BLUE, C_PURPLE, C_PINK};
+// Index 8 (FAMILY_RECORDED) = magenta.
+static const uint8_t kFamDim[9]    = {C_RED_DIM, C_ORANGE_DIM, C_YELLOW_DIM, C_GREEN_DIM,
+                                      C_CYAN_DIM, C_BLUE_DIM, C_PURPLE_DIM, C_PINK_DIM,
+                                      C_MAGENTA_DIM};
+static const uint8_t kFamBright[9] = {C_RED, C_ORANGE, C_YELLOW, C_GREEN,
+                                      C_CYAN, C_BLUE, C_PURPLE, C_PINK, C_MAGENTA};
 
 // Lane colours for the right-hand column: A B C D G1 G2
 static const uint8_t kLaneColour[NUM_LANES] = {C_PURPLE, C_PINK, C_CYAN, C_BLUE, C_ORANGE, C_YELLOW};
+static const uint8_t kLaneDim[NUM_LANES]    = {C_PURPLE_DIM, C_PINK_DIM, C_CYAN_DIM, C_BLUE_DIM,
+                                               C_ORANGE_DIM, C_YELLOW_DIM};
+
+static inline int FamilyIndex(uint8_t f) { return f >= FAMILY_RECORDED ? FAMILY_RECORDED : (f & 7); }
 
 static void RenderScenes(void)
 {
@@ -389,19 +395,41 @@ static void RenderScenes(void)
     const bool flash = (s_nowMs / 125) & 1;
     const bool onBeat = gS.beatTick < 12;          // first 16th of each beat
     const uint64_t held = gS.heldPads;
+    const bool rec = gS.recordMode;
+    const int recScene = gS.recScene;
+    const uint8_t recState = gS.recState;      // RS_IDLE / RS_ARMED / RS_RECORDING
+    int emptyLit = gS.capacity;                // Record mode: empty pads that still fit a take
 
     for (int s = 0; s < NUM_SCENES; s++) {
         int x = ScenePadX(s), y = ScenePadY(s);
         const Scene& sc = gScenes[s];
         uint8_t col = C_OFF;
         if (sc.used) {
-            int f = sc.family & 7;
+            int f = FamilyIndex(sc.family);
             col = kFamDim[f];
             if (s == playing)     col = onBeat ? (uint8_t)C_WHITE : kFamBright[f];
             else if (s == queued) col = flash ? kFamBright[f] : (uint8_t)C_OFF;
+        } else if (rec && emptyLit > 0) {
+            // Empty pads light dim while memory can still hold a take of
+            // the current length, so the grid doubles as a fuel gauge.
+            col = C_DIM;
+            emptyLit--;
+        }
+        if (rec && s == recScene) {
+            if (recState == 2)      col = C_RED;                              // recording
+            else if (recState == 1) col = flash ? (uint8_t)C_RED : (uint8_t)C_OFF;  // armed
         }
         if ((held >> (y * 8 + x)) & 1u) col = C_WHITE;
         SetPad(x, y, col);
+    }
+
+    // Record-mode knob overlay on the top grid row: the value being set.
+    if (rec && gS.overlay) {
+        int n = 0; uint8_t c = C_WHITE;
+        if (gS.overlay == 1)      { n = gS.recLenIdx + 1;    c = C_RED; }      // free,1,2,4,8,16 bars
+        else if (gS.overlay == 2) { n = gS.recStartIdx + 1;  c = C_ORANGE; }   // now, beat, bar, gate
+        else                      { n = gS.overdubLevel + 1; c = C_MAGENTA; }  // replace .. heavy overdub
+        for (int x = 0; x < 8; x++) SetPad(x, 7, x < n ? (x == n - 1 ? (uint8_t)C_WHITE : c) : (uint8_t)C_OFF);
     }
 }
 
@@ -445,12 +473,6 @@ static void RenderSettings(void)
 
 static void Render(void)
 {
-    if (gS.powerTest) {
-        // USB power test: every LED full white at the current brightness.
-        for (int i = 11; i <= 99; i++) if (i % 10 != 0) s_want[i] = C_WHITE;
-        return;
-    }
-
     if (gS.view == VIEW_SETTINGS) RenderSettings();
     else RenderScenes();
 
@@ -469,14 +491,16 @@ static void Render(void)
 
     // Right column: lanes A B C D G1 G2 (red when muted; gates flash when
     // high), then STOP.
+    // In Record mode the column shows which lanes are armed (red) instead.
     for (int i = 0; i < NUM_LANES; i++) {
         uint8_t col = kLaneColour[i];
-        if ((gS.mutes >> i) & 1u) col = C_RED_DIM;
-        else if (i >= NUM_CV_LANES && ((gS.gates >> (i - NUM_CV_LANES)) & 1u)) col = C_WHITE;
+        if (gS.recordMode)                 col = ((gS.armMask >> i) & 1u) ? (uint8_t)C_RED : kLaneDim[i];
+        else if ((gS.mutes >> i) & 1u)     col = C_RED_DIM;
+        if (i >= NUM_CV_LANES && ((gS.gates >> (i - NUM_CV_LANES)) & 1u)) col = C_WHITE;
         s_want[SideCC(i)] = col;
     }
     s_want[SideCC(SIDE_STOP)] = gS.playing >= 0 ? C_RED : C_RED_DIM;
-    s_want[SideCC(7)] = C_OFF;
+    s_want[SideCC(SIDE_UNDO)] = gS.canUndo ? C_GREEN_DIM : C_OFF;
     for (int i = 0; i < 8; i++) if ((btn >> (8 + i)) & 1u) s_want[SideCC(i)] = C_WHITE;
 
     // Logo: beat flash. White = internal clock, orange = external,
@@ -486,6 +510,14 @@ static void Render(void)
     if (!gS.lpProgrammer)                   logo = ((s_nowMs / 250) & 1) ? C_ORANGE : C_OFF;
     else if (gS.clockState == CLK_FROZEN)   logo = ((s_nowMs / 500) & 1) ? C_RED : C_OFF;
     else if (gS.clockState == CLK_EXTERNAL) logo = gS.beatTick < 12 ? C_ORANGE : C_ORANGE_DIM;
+    else if (gS.recordMode) {
+        // Record mode: recording memory in use, flashing on the beat.
+        uint8_t p = gS.poolPercent;
+        bool on = gS.beatTick < 12;
+        if (p < 75)      logo = on ? C_GREEN : C_GREEN_DIM;
+        else if (p < 95) logo = on ? C_ORANGE : C_ORANGE_DIM;
+        else             logo = on ? C_RED : C_RED_DIM;
+    }
     else                                    logo = gS.beatTick < 12 ? C_WHITE : C_DIM;
     s_want[LOGO_LED] = logo;
 }

@@ -90,3 +90,30 @@ bool EvalGateLane(const Lane& l, uint32_t posQ8)
     LanePhase(l, posQ8, ph, cycle);
     return ph < (uint32_t)l.width * 65536u / 100u;
 }
+
+int32_t EvalRecCv(const Lane& l, ChainReader& r, uint32_t posQ8, int32_t depthPercent)
+{
+    if (l.data == POOL_NONE || l.recLen == 0) return l.offsetMv;
+    r.Attach(l.data);
+    uint32_t t = (posQ8 >> 8) % l.recLen;
+    uint32_t f = posQ8 & 0xFF;
+    int32_t a = SampleToMv(r.GetSample(t));
+    int32_t b = SampleToMv(r.GetSample(t + 1 < l.recLen ? t + 1 : 0));
+    int32_t mv = a + (((b - a) * (int32_t)f) >> 8);
+    return l.offsetMv + (mv - l.offsetMv) * depthPercent / 100;
+}
+
+bool EvalRecGate(const Lane& l, ChainReader& r, GateCursor& c, uint32_t posQ8)
+{
+    if (l.data == POOL_NONE || l.recLen == 0) return false;
+    r.Attach(l.data);
+    uint32_t t = (posQ8 >> 8) % l.recLen;
+    if (c.head != l.data || c.gen != gPoolGen || t < c.tick) {   // new lane, looped or reversed
+        c.head = l.data;
+        c.gen = gPoolGen;
+        c.index = 0;
+    }
+    c.tick = t;
+    while (c.index < l.edges && r.GetEdge(c.index) <= t) c.index++;
+    return c.index & 1u;   // the gate starts low and toggles at each edge
+}

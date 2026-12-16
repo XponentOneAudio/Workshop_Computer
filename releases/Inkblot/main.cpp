@@ -1,7 +1,7 @@
 // Inkblot — Launchpad X CV scene player/recorder for the Workshop Computer
 // (designed for the Lumatic Visual Devices Rorschach video synth)
 //
-// MILESTONE 2: clock, scene launching and test scenes. See README.md.
+// MILESTONE 3: recording. See README.md.
 // The full card is specified in DESIGN.md.
 //
 // Core 0: ProcessSample at 48 kHz — panel, Launchpad events, clock,
@@ -14,6 +14,8 @@
 #include "scenes.h"
 #include "clock.h"
 #include "engine.h"
+#include "pool.h"
+#include "recorder.h"
 
 #include "pico/multicore.h"
 
@@ -54,6 +56,9 @@ public:
         gS.playing = -1;
         gS.queued = -1;
         gS.quantise = Q_BAR;
+        gS.armMask = 0x1F;                          // A B C D G1 (not G2)
+        gS.recLenIdx = 2;                           // 2 bars
+        gS.recStartIdx = RST_BAR;
         gS.tempoPreset = 5;                         // 120 BPM
         gS.brightness = DEFAULT_BRIGHTNESS_LEVEL;
         gS.cvOutsCalibrated = CVOutsCalibrated();
@@ -72,16 +77,37 @@ protected:
             HandleEvent(ev);
         }
 
-        // Switch: Up = Thru (Record mode from milestone 3), Middle = Play,
-        // Down (held) = USB power test (Save from milestone 4).
+        // Switch: Up = Record, Middle = Play, Down (held) + pad = clear
+        // that scene (Down alone becomes Save in milestone 4).
         Switch sw = SwitchVal();
-        gS.thru = (sw == Switch::Up);
-        gS.powerTest = (sw == Switch::Down);
+        bool rec = (sw == Switch::Up);
+        if (gS.recordMode && !rec) LeaveRecord();
+        gS.recordMode = rec;
+        gS.downHeld = (sw == Switch::Down);
 
         clock.Process(PulseIn2RisingEdge(), Connected(Input::Pulse2));
+        const uint32_t ticks = clock.Ticks();
 
-        if (!gS.thru && PulseIn1RisingEdge()) Pulse1Action();
+        bool p1Rise = PulseIn1RisingEdge();
+        if (!gS.recordMode && p1Rise) Pulse1Action();
         if (tapTimer < 0x7FFFFFFF) tapTimer++;
+
+        // Inputs, in calibrated mV where the Computer has input calibration
+        inMv[0] = AudioInMillivolts(0);
+        inMv[1] = AudioInMillivolts(1);
+        inMv[2] = CVInMillivolts(0);
+        inMv[3] = CVInMillivolts(1);
+        inGate[0] = PulseIn1();
+        inGate[1] = G2Source();
+
+        RecState before = recorder.state;
+        if (recorder.Process(ticks, inMv, inGate, p1Rise)) {
+            Launch(recorder.scene, 0);   // the take is tick 0 of the scene
+            gS.review = 0;
+        }
+        if (before == RS_RECORDING && recorder.state == RS_IDLE) TakeDone();
+        gS.recState = recorder.state;
+        gS.recScene = (int8_t)recorder.scene;
 
         CheckLaunch();
         if (++controlCount >= CONTROL_DIV) {
@@ -124,6 +150,18 @@ private:
 
     uint32_t randState = 12345;
 
+    // Recording
+    Recorder recorder;
+    int32_t  inMv[4] = {0, 0, 0, 0};
+    bool     inGate[2] = {false, false};
+    uint8_t  overdubAmt = 0;
+    int32_t  lastKnob[3] = {-1, -1, -1};
+    uint32_t overlayTimer = 0;
+
+    // Playback of recorded lanes
+    ChainReader reader[NUM_LANES];
+    GateCursor  cursor[2];
+
     // ── Events from the Launchpad ────────────────────────────────────
     void HandleEvent(uint32_t ev)
     {
@@ -137,8 +175,11 @@ private:
             uint64_t bit = 1ull << (y * 8 + x);
             if (d2) {
                 gS.heldPads = gS.heldPads | bit;
+                int s = SceneFromPad(x, y);
                 if (gS.view == VIEW_SETTINGS) SettingsPad(x, y);
-                else Queue(SceneFromPad(x, y));
+                else if (gS.downHeld) ClearPad(s);
+                else if (gS.recordMode) RecordPad(s);
+                else Queue(s);
             } else {
                 gS.heldPads = gS.heldPads & ~bit;
             }
@@ -177,8 +218,22 @@ private:
             int b = ButtonBit(cc);
             if (b < 8) break;
             int side = b - 8;
-            if (side < NUM_LANES) gS.mutes = gS.mutes ^ (uint8_t)(1u << side);
-            else if (side == SIDE_STOP) Stop();
+            if (side < NUM_LANES) {
+                if (gS.recordMode) {            // Record mode: arm / disarm
+                    if (recorder.state != RS_RECORDING) {
+                        gS.armMask = gS.armMask ^ (uint8_t)(1u << side);
+                        gS.review = 0;
+                    }
+                } else {                         // Play mode: mute
+                    gS.mutes = gS.mutes ^ (uint8_t)(1u << side);
+                }
+            } else if (side == SIDE_STOP) {
+                Stop();
+            } else if (side == SIDE_UNDO) {
+                int sc = recorder.Undo();
+                if (sc >= 0 && sc == gS.playing && !gScenes[sc].used) Stop();
+                gS.canUndo = recorder.CanUndo();
+            }
             break;
         }
         }
@@ -283,8 +338,11 @@ private:
 
     void Step(int dir)
     {
-        int base = gS.queued >= 0 ? gS.queued : gS.playing >= 0 ? gS.playing : (dir > 0 ? -1 : 0);
-        Queue((base + dir + NUM_SCENES) % NUM_SCENES);
+        int s = gS.queued >= 0 ? gS.queued : gS.playing >= 0 ? gS.playing : (dir > 0 ? -1 : 0);
+        for (int i = 0; i < NUM_SCENES; i++) {      // skip empty pads
+            s = (s + dir + NUM_SCENES) % NUM_SCENES;
+            if (gScenes[s].used) { Queue(s); return; }
+        }
     }
 
     void Stop()
@@ -319,9 +377,117 @@ private:
         }
     }
 
+    // ── Recording (DESIGN.md §7) ─────────────────────────────────────
+    void RecordPad(int s)
+    {
+        if (recorder.state == RS_RECORDING) {
+            // The recording pad stops the take; other pads write G2 gates.
+            if (s == recorder.scene) recorder.RequestStop(clock.Ticks());
+            return;
+        }
+        if (recorder.state == RS_ARMED && s == recorder.scene) {
+            recorder.RequestStop(clock.Ticks());      // cancel
+            return;
+        }
+        if (gS.armMask == 0) return;
+        recorder.Arm(s, gS.armMask, gS.recStartIdx, kRecLengthBars[gS.recLenIdx],
+                     overdubAmt, clock.Ticks());
+        gS.review = 0;
+        if (gS.queued == s) gS.queued = -1;
+    }
+
+    void TakeDone()
+    {
+        // Play the new take from its start, with every lane playing back.
+        // A take aborted for lack of memory leaves an empty scene: stop it.
+        if (gS.playing == recorder.scene) {
+            if (gScenes[recorder.scene].used) Restart();
+            else Stop();
+        }
+        gS.review = 1;
+        gS.canUndo = recorder.CanUndo();
+        gS.poolFull = recorder.poolFull;
+    }
+
+    void LeaveRecord()
+    {
+        // Switching back to Play ends a take at the nearest beat, or
+        // cancels one that hasn't started.
+        if (recorder.state != RS_IDLE) recorder.RequestStop(clock.Ticks());
+        gS.review = 0;
+    }
+
+    void ClearPad(int s)
+    {
+        recorder.Clear(s);
+        if (gS.playing == s) Stop();
+        if (gS.queued == s) gS.queued = -1;
+        gS.canUndo = recorder.CanUndo();
+    }
+
+    // G2 is recorded from the Launchpad: while a take is running, holding
+    // any pad other than the recording one writes a gate.
+    bool G2Source() const
+    {
+        uint64_t held = gS.heldPads;
+        if (recorder.state == RS_RECORDING && recorder.scene >= 0) {
+            int b = ScenePadY(recorder.scene) * 8 + ScenePadX(recorder.scene);
+            held &= ~(1ull << b);
+        }
+        return held != 0;
+    }
+
+    // Record-mode knobs (DESIGN.md §7.2), with a short overlay on the
+    // Launchpad's top row showing the value being changed.
+    void ReadRecordKnobs()
+    {
+        int32_t k[3] = {KnobVal(Knob::Main), KnobVal(Knob::X), KnobVal(Knob::Y)};
+        uint8_t lenIdx = (uint8_t)(k[0] * NUM_REC_LENGTHS / 4096);
+        uint8_t startIdx = (uint8_t)(k[1] * RST_COUNT / 4096);
+        // Y: overdub. Bottom 10 % = replace; then 10 % .. 90 % feedback.
+        uint8_t od = k[2] < 400 ? 0 : (uint8_t)(25 + (k[2] - 400) * 205 / (4095 - 400));
+
+        for (int i = 0; i < 3; i++) {
+            if (lastKnob[i] < 0) lastKnob[i] = k[i];
+            int32_t d = k[i] - lastKnob[i];
+            if (d > 60 || d < -60) {
+                lastKnob[i] = k[i];
+                gS.overlay = (uint8_t)(i + 1);
+                overlayTimer = SAMPLE_RATE * 3 / 2;
+            }
+        }
+        gS.recLenIdx = lenIdx;
+        gS.recStartIdx = startIdx;
+        overdubAmt = od;
+        gS.overdubLevel = (uint8_t)(od == 0 ? 0 : 1 + (od - 25) * 7 / 206);
+
+        // Capacity (DESIGN.md §10.1): how many more takes of this length,
+        // on the armed lanes, fit in the free pool. Free length counts as
+        // 4 bars.
+        uint32_t bars = kRecLengthBars[lenIdx] ? kRecLengthBars[lenIdx] : 4;
+        uint32_t need = Recorder::BlocksNeeded(gS.armMask, bars * TICKS_PER_BAR);
+        uint32_t fit = need ? PoolFreeBlocks() / need : NUM_SCENES;
+        gS.capacity = (uint8_t)(fit > NUM_SCENES ? NUM_SCENES : fit);
+    }
+
     // ── Knobs (DESIGN.md §8.2) ───────────────────────────────────────
     void ReadKnobs()
     {
+        gS.poolPercent = (uint8_t)((POOL_BLOCKS - PoolFreeBlocks()) * 100u / POOL_BLOCKS);
+        if (overlayTimer > CONTROL_DIV) overlayTimer -= CONTROL_DIV;
+        else { overlayTimer = 0; gS.overlay = 0; }
+
+        if (gS.recordMode) {
+            // Main/X/Y are record settings; playback runs at x1, full
+            // depth, no glide, so takes line up with what you hear.
+            ReadRecordKnobs();
+            ratioZone = RATIO_UNITY_ZONE;
+            depthPercent = 100;
+            slewShift = 0;
+            return;
+        }
+        for (int i = 0; i < 3; i++) lastKnob[i] = -1;
+
         // Main: speed ratio, with hysteresis between zones.
         int32_t k = KnobVal(Knob::Main);
         if (k < kRatioEdges[ratioZone] - 40 || k >= kRatioEdges[ratioZone + 1] + 40) {
@@ -369,43 +535,45 @@ private:
         if (wrapped && launchAtEnd && gS.queued >= 0) Launch(gS.queued, 0);
     }
 
+    bool FormLane0() const
+    {
+        return gS.playing < 0 || gScenes[gS.playing].lane[0].outType == OT_FORM;
+    }
+
     void EvaluateLanes()
     {
-        if (gS.thru) {
-            // Outputs follow the inputs (DESIGN.md §7.1).
-            // Calibrated readings where the Computer has input calibration
-            // in EEPROM; otherwise ComputerCard's nominal +-6 V scale.
-            targetMv[0] = AudioInMillivolts(0);
-            targetMv[1] = AudioInMillivolts(1);
-            targetMv[2] = CVInMillivolts(0);
-            targetMv[3] = CVInMillivolts(1);
-            targetMv[0] = QuantiseForm(ClampMv(targetMv[0]));
-            for (int i = 1; i < NUM_CV_LANES; i++) targetMv[i] = ClampMv(targetMv[i]);
-            gate[0] = PulseIn1();
-            gate[1] = false;
-            return;
-        }
-
-        if (gS.playing < 0) {
-            for (int i = 0; i < NUM_CV_LANES; i++) targetMv[i] = 0;
-            gate[0] = gate[1] = false;
-            return;
-        }
-
+        // In Record mode, armed lanes monitor their inputs (DESIGN.md §7.1),
+        // except after a take, when everything plays back for review.
+        const bool monitor = gS.recordMode && !gS.review;
+        const uint8_t arm = gS.armMask;
         const int s = gS.playing;
-        const Scene& sc = gScenes[s];
+        const Scene* sc = s >= 0 ? &gScenes[s] : nullptr;
+
         for (int i = 0; i < NUM_CV_LANES; i++) {
-            const Lane& l = sc.lane[i];
             int32_t mv = 0;
-            if (!((gS.mutes >> i) & 1u)) {
-                mv = ClampMv(EvalCvLane(l, s, i, scenePosQ8, depthPercent));
+            if (monitor && ((arm >> i) & 1u)) {
+                mv = ClampMv(inMv[i]);
+                if (i == 0 && FormLane0()) mv = QuantiseForm(mv);
+            } else if (sc && !((gS.mutes >> i) & 1u)) {
+                const Lane& l = sc->lane[i];
+                mv = (l.mode == LM_REC) ? EvalRecCv(l, reader[i], scenePosQ8, depthPercent)
+                                        : EvalCvLane(l, s, i, scenePosQ8, depthPercent);
+                mv = ClampMv(mv);
                 if (l.outType == OT_FORM) mv = QuantiseForm(mv);
             }
             targetMv[i] = mv;
         }
         for (int g = 0; g < 2; g++) {
             int i = NUM_CV_LANES + g;
-            gate[g] = !((gS.mutes >> i) & 1u) && EvalGateLane(sc.lane[i], scenePosQ8);
+            bool on = false;
+            if (monitor && ((arm >> i) & 1u)) {
+                on = inGate[g];
+            } else if (sc && !((gS.mutes >> i) & 1u)) {
+                const Lane& l = sc->lane[i];
+                on = (l.mode == LM_REC) ? EvalRecGate(l, reader[i], cursor[g], scenePosQ8)
+                                        : EvalGateLane(l, scenePosQ8);
+            }
+            gate[g] = on;
         }
     }
 
@@ -419,7 +587,7 @@ private:
     void WriteOutputs()
     {
         int32_t out[NUM_CV_LANES];
-        bool formLane0 = gS.thru || (gS.playing >= 0 && gScenes[gS.playing].lane[0].outType == OT_FORM);
+        bool formLane0 = FormLane0();
         for (int i = 0; i < NUM_CV_LANES; i++) {
             int32_t t = targetMv[i] << 16;
             bool noSlew = (slewShift == 0) || (i == 0 && formLane0);
@@ -454,6 +622,7 @@ int main()
     set_sys_clock_khz(144000, true);
 
     EngineInit();
+    PoolInit();
     BuildTestScenes();
 
     // static, not a local: core 0's stack is small (see Butter Knife).
