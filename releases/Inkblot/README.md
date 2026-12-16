@@ -2,7 +2,7 @@
 
 A CV scene recorder and player for the Workshop Computer, played from a **Novation Launchpad X** and designed for the **Lumatic Visual Devices Rorschach** video synth. The full specification is in [DESIGN.md](DESIGN.md).
 
-> **Status: milestone 2 of 8.** The clock, scene launching and 64 built-in test scenes work. Recording arrives in milestone 3. Both builds compile cleanly against Pico SDK 2.2.0, and the clock and lane engines pass desktop tests (`tests/`), but **neither build has been run on hardware yet**.
+> **Status: milestone 2 of 8.** **Milestone 1 passed on hardware:** cold boots, hot-plugging the Launchpad and reboots all work, the outputs read 5.00 V ±0.01 V, the Launchpad runs stably at full brightness, and all the knobs and pads respond. Milestone 2 (the clock, scene launching and 64 built-in test scenes) compiles cleanly, and its clock and lane engines pass desktop tests (`tests/`), but it is **not yet tested on hardware**.
 >
 > | Build | What it's for |
 > |---|---|

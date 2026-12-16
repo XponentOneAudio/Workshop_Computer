@@ -18,7 +18,7 @@ You patch four CVs and up to two gates into the Computer and record them into **
 |---|---|
 | Computer hardware | **Rev 1.1.** The Launchpad X has been confirmed to work as a USB device plugged straight into the Computer, which acts as host and powers it. Nothing else can be plugged into the Computer's USB port. |
 | Launchpad X | Confirmed working on a Rev 1.1 Computer by **Butter Knife** (`116_Butter_Knife`, branch `ccr-735b01d0-65rvcz`). That card includes its own USB MIDI host class driver, because Pico SDK 2.2.0 / TinyUSB 0.18 has none, and Inkblot reuses it (§13). The Launchpad Mini MK3 uses the same Programmer-mode layout, so it should work too, within the limits of its smaller feature set. |
-| USB power | The Computer's USB-C port has a budget of about **150 mA** (from Butter Knife's notes). The Launchpad works plugged in directly. Keep LED brightness moderate, and recommend a powered hub in the README for very bright layouts. Hubs are supported. |
+| USB power | **Tested in milestone 1:** the Launchpad X runs stably at **full brightness** with every LED lit, powered directly from the Computer. Full brightness is the default. |
 | Rorschach inputs | From the Lumatic manual: **6 CV inputs at 0–5 V**, clipped outside that range, and **7 gate inputs that accept 2–5 V**. The default output range is therefore 0–5 V. See §3a for the full integration notes. |
 | Flash | Assume a 2 MB card. Scene data goes in the top 512 KB of flash (see §9). A 16 MB card (`FlashSizeBytes()`) could hold far more, which is a v2 idea. |
 
@@ -444,6 +444,7 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 4. **Clock sources** will be a Workshop System LFO or Eurorack gates. The defaults are PPQN 1 with Tight tracking, plus the slow-LFO-aware handback (§12).
 5. **The Pulse Outs drive the Rorschach's gate inputs directly.** The user has confirmed this is safe.
 6. **Rev 1.1 + Launchpad X** is confirmed working, and Butter Knife is the base for the driver and storage.
+7. **Milestone 1 hardware results:** cold boot, hot-plug and reboot all work. CV and Audio Outs read 5.00 V ±0.01 V at the nominal scale, so the Audio Outs need no trim. Full LED brightness is stable.
 
 ## 16. Still to decide (no blockers)
 - Exact colours for each scene type and FORM family. These can be tuned on hardware.

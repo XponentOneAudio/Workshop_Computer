@@ -64,7 +64,7 @@ extern volatile SharedState gS;
 
 // Brightness levels (Launchpad scale 0..127).
 static const uint8_t kBrightnessLevels[8] = {16, 32, 48, 64, 80, 96, 112, 127};
-#define DEFAULT_BRIGHTNESS_LEVEL 5   // 96, as in Launchpad Life
+#define DEFAULT_BRIGHTNESS_LEVEL 7   // full: confirmed stable on Rev 1.1 (M1 test)
 
 // ── Launchpad -> core 0 event queue (single producer, single consumer) ──
 enum EventType : uint8_t {

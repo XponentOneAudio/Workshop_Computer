@@ -27,8 +27,9 @@ EventQueue gEvents;
 #define GRACE_TICKS    6          // a launch pressed up to 1/32 note late plays at once
 
 // Audio Outs are not calibrated. ComputerCard's range is -2048..2047; this
-// is the NOMINAL voltage of +2047, to be trimmed once measured (milestone 1
-// test 3). Inputs are assumed to use the same scale.
+// is the voltage of +2047. Milestone 1 hardware test: 5 V requested read
+// 5.00 V +-0.01 V, so no trim is needed. Inputs are assumed to use the same
+// scale (to be checked in milestone 3).
 #define AUDIO_NOMINAL_FULL_MV 6000
 
 // Speed ratios for the Main knob (DESIGN.md §8.2), as num/den.
