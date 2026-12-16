@@ -109,7 +109,7 @@ Each row is one setting and each pad one value. The current value is white.
 | 4 | Tracking · Clock stop | Pads 1–2: **Tight** (follows a wobbling LFO), Smooth (for steady gates) · Pads 5–6: **Hand back** to internal, Freeze |
 | 5 | Pulse In 1 | **Reset**, Next scene, Random scene |
 | 6 | Internal tempo | 60, 80, 90, 100, 110, **120**, 130, 140 BPM |
-| 7 | Calibration status (information only) | Pad 7 = CV Outs, pad 8 = inputs. Green = the Computer has calibration data, red = none (nominal scale used). |
+| 7 | Calibration status (information only) | Pad 1 = factory reset (hold Shift; milestone 4). Pad 2 = green if a save was loaded at power-up. Pad 7 = CV Outs, pad 8 = inputs. Green = the Computer has calibration data, red = none (nominal scale used). |
 | 8 | Launchpad brightness | 8 levels |
 
 ### Clocking from a Workshop LFO
@@ -191,16 +191,16 @@ Push the switch **Down** and let go to save every scene, every recording and the
 - **Saving and clearing:** Down + pad still clears a scene. A Down press used to clear something doesn't save when you let go.
 - **Saving during a take:** if a take is recording, the save waits for it to finish, so the save includes it. An armed take that hasn't started yet is cancelled.
 - **Locked while saving:** arming, clearing, undo and factory reset are ignored until the save finishes. Launching scenes, knobs and the clock all keep working.
-- **At power-up** the last save loads automatically. Settings row 2 (from the bottom), pad 2 is green if a save was loaded.
+- **At power-up** the last save loads automatically. Settings row 7, pad 2 is green if a save was loaded.
 - **What's saved:** all 64 scenes and recordings, the internal tempo, and the Settings view choices (clock, quantise, Pulse In 1 role, brightness), plus which lanes are armed. Mutes, the playing scene and the knob positions aren't saved. Undo history is lost at power-off.
 - **Safe against power cuts:** saves alternate between two areas of flash, and the newest one only counts once it's completely written and its checksum reads back correctly. If power fails mid-save, the card loads the previous save.
-- **Factory reset:** in Settings, hold **Shift** (Capture MIDI) and press row 2 (from the bottom), pad 1. The scenes go back to the built-in test scenes and the settings to defaults. Flash isn't touched until you save, so power-cycling without saving brings your last save back.
+- **Factory reset:** in Settings, hold **Shift** (Capture MIDI) and press row 7, pad 1. The scenes go back to the built-in test scenes and the settings to defaults. Flash isn't touched until you save, so power-cycling without saving brings your last save back.
 
 Each save is about 154 KB, and only the parts that changed since that area was last written are rewritten.
 
 ### Tests to try
 
-1. **Round trip:** record a couple of takes, change the tempo and a setting, save, power off and on. Everything should come back, and Settings row 2 pad 2 should be green.
+1. **Round trip:** record a couple of takes, change the tempo and a setting, save, power off and on. Everything should come back, and Settings row 7 pad 2 should be green.
 2. **Save while playing:** save with a scene playing into the Rorschach. Watch for any glitch on the outputs or the picture, and for the Launchpad freezing. The Launchpad's LEDs may pause briefly between sectors.
 3. **Clear without saving:** hold Down, press a pad to clear it, let go. It should clear and not save.
 4. **Save at the end of a take:** start a free-length take, then flick the switch to Middle and push Down. The save should start once the take ends.
