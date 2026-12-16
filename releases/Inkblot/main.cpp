@@ -29,7 +29,7 @@ EventQueue gEvents;
 // Audio Outs are not calibrated. ComputerCard's range is -2048..2047; this
 // is the voltage of +2047. Milestone 1 hardware test: 5 V requested read
 // 5.00 V +-0.01 V, so no trim is needed. Inputs are assumed to use the same
-// scale (to be checked in milestone 3).
+// scale.
 #define AUDIO_NOMINAL_FULL_MV 6000
 
 // Speed ratios for the Main knob (DESIGN.md §8.2), as num/den.
@@ -56,6 +56,8 @@ public:
         gS.quantise = Q_BAR;
         gS.tempoPreset = 5;                         // 120 BPM
         gS.brightness = DEFAULT_BRIGHTNESS_LEVEL;
+        gS.cvOutsCalibrated = CVOutsCalibrated();
+        gS.inputsCalibrated = InputsCalibrated();
         SyncClockSettings();
     }
 
@@ -371,9 +373,12 @@ private:
     {
         if (gS.thru) {
             // Outputs follow the inputs (DESIGN.md §7.1).
-            const int16_t in[4] = {AudioIn1(), AudioIn2(), CVIn1(), CVIn2()};
-            for (int i = 0; i < NUM_CV_LANES; i++)
-                targetMv[i] = (int32_t)in[i] * AUDIO_NOMINAL_FULL_MV / 2048;
+            // Calibrated readings where the Computer has input calibration
+            // in EEPROM; otherwise ComputerCard's nominal +-6 V scale.
+            targetMv[0] = AudioInMillivolts(0);
+            targetMv[1] = AudioInMillivolts(1);
+            targetMv[2] = CVInMillivolts(0);
+            targetMv[3] = CVInMillivolts(1);
             targetMv[0] = QuantiseForm(ClampMv(targetMv[0]));
             for (int i = 1; i < NUM_CV_LANES; i++) targetMv[i] = ClampMv(targetMv[i]);
             gate[0] = PulseIn1();

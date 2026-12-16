@@ -2,7 +2,7 @@
 
 A CV scene recorder and player for the Workshop Computer, played from a **Novation Launchpad X** and designed for the **Lumatic Visual Devices Rorschach** video synth. The full specification is in [DESIGN.md](DESIGN.md).
 
-> **Status: milestone 2 of 8.** **Milestone 1 passed on hardware:** cold boots, hot-plugging the Launchpad and reboots all work, the outputs read 5.00 V ±0.01 V, the Launchpad runs stably at full brightness, and all the knobs and pads respond. Milestone 2 (the clock, scene launching and 64 built-in test scenes) compiles cleanly, and its clock and lane engines pass desktop tests (`tests/`), but it is **not yet tested on hardware**.
+> **Status: milestone 2 of 8.** **Milestone 1 passed on hardware:** cold boots, hot-plugging the Launchpad and reboots all work, the outputs read 5.00 V ±0.01 V, the Launchpad runs stably at full brightness, and all the knobs and pads respond. **Milestone 2 passed on hardware:** the clock, scene launching and 64 built-in test scenes all work. Inputs now use the Computer's input calibration where present: a 5 V input read 4.94 V before this change.
 >
 > | Build | What it's for |
 > |---|---|
@@ -87,7 +87,7 @@ Every pad holds a built-in test scene for the recommended patch. Each row is a f
 | **Main knob** | **Speed**, in steps that stay in sync with the clock: ÷4, ÷3, ÷2, ×⅔, **×1** (around noon), ×1.5, ×2, ×3, ×4. Fully counter-clockwise plays in reverse at ×1. |
 | **X knob** | **Depth**: how far the LFOs swing. 0 % to 200 %, with a wide 100 % detent at noon. |
 | **Y knob** | **Glide**, from none to about 5 s, on CV Out 2 and the Audio Outs. FORM is never glided, so it never passes through other patterns. |
-| **Switch Up** | **Thru:** outputs follow the inputs (Audio In 1/2 and CV In 1/2 go to A–D, Pulse In 1 to G1). This becomes Record mode in milestone 3. |
+| **Switch Up** | **Thru:** outputs follow the inputs (Audio In 1/2 and CV In 1/2 go to A–D, Pulse In 1 to G1). The inputs use the Computer's calibration if it has any (see Settings row 7). This becomes Record mode in milestone 3. |
 | **Switch Middle** | Play |
 | **Switch Down** (hold) | USB power test, as in milestone 1. This becomes Save in milestone 4. |
 | **Pulse In 1** | Reset (default), Next scene, or Random scene: see Settings |
@@ -107,6 +107,7 @@ Each row is one setting and each pad one value. The current value is white.
 | 4 | Tracking · Clock stop | Pads 1–2: **Tight** (follows a wobbling LFO), Smooth (for steady gates) · Pads 5–6: **Hand back** to internal, Freeze |
 | 5 | Pulse In 1 | **Reset**, Next scene, Random scene |
 | 6 | Internal tempo | 60, 80, 90, 100, 110, **120**, 130, 140 BPM |
+| 7 | Calibration status (information only) | Pad 7 = CV Outs, pad 8 = inputs. Green = the Computer has calibration data, red = none (nominal scale used). |
 | 8 | Launchpad brightness | 8 levels |
 
 ### Clocking from a Workshop LFO

@@ -445,6 +445,7 @@ This edits **one lane of the selected scene**. Pick the lane with the right-hand
 5. **The Pulse Outs drive the Rorschach's gate inputs directly.** The user has confirmed this is safe.
 6. **Rev 1.1 + Launchpad X** is confirmed working, and Butter Knife is the base for the driver and storage.
 7. **Milestone 1 hardware results:** cold boot, hot-plug and reboot all work. CV and Audio Outs read 5.00 V ±0.01 V at the nominal scale, so the Audio Outs need no trim. Full LED brightness is stable.
+8. **Milestone 2 hardware results:** all tests passed. A 5 V input on CV In 1 read 4.94 V on Audio Out 1 in Thru, which is a 1.2 % input error. The inputs now use the Computer's EEPROM input calibration when it has any; the card adds the missing `CVInMillivolts` to its copy of ComputerCard. If the Computer has no input calibration, milestone 7's calibration page gets a per-input gain trim (patch a known 5 V and press a pad).
 
 ## 16. Still to decide (no blockers)
 - Exact colours for each scene type and FORM family. These can be tuned on hardware.

@@ -54,6 +54,8 @@ struct SharedState {
     uint8_t  pulse1Role;         // Pulse1Role
     int8_t   tempoPreset;        // index into kTempoPresets, -1 = other
     uint8_t  brightness;         // Launchpad brightness level 0..7
+    uint8_t  cvOutsCalibrated;   // EEPROM calibration present (Settings row 7)
+    uint8_t  inputsCalibrated;
 
     // ── Written by core 1 ────────────────────────────────────────────
     uint8_t  lpConnected;        // a Launchpad is enumerated

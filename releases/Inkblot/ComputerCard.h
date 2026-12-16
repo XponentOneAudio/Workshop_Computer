@@ -398,6 +398,14 @@ protected:
 		return SignedADCToMillivolts((i ? adcInR : adcInL), i);
 	}
 
+	/// Return calibrated CV In in millivolts (i=0 or 1).
+	/// (Added for Inkblot, analogous to AudioInMillivolts. Uses the CV input
+	/// calibration coefficients when the Computer has input calibration.)
+	int32_t __not_in_flash_func(CVInMillivolts)(int i)
+	{
+		return SignedADCToMillivolts(cv[i ? 1 : 0], 2 + (i ? 1 : 0));
+	}
+
 	/*
 	  Where are the CVInMillivolts functions?
 	  

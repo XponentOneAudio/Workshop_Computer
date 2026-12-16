@@ -429,7 +429,11 @@ static void RenderSettings(void)
     SetPad(5, 4, gS.stopMode == 1 ? C_WHITE : C_RED_DIM);
     SettingRow(3, 3, gS.pulse1Role, C_BLUE_DIM);      // Reset / Next / Random
     SettingRow(2, NUM_TEMPO_PRESETS, gS.tempoPreset, C_PURPLE_DIM);
+    // Row 1: calibration status (information only). Pad 7 = CV Outs,
+    // pad 8 = inputs: green = calibration data found, red = none.
     SettingRow(1, 0, -1, C_OFF);
+    SetPad(6, 1, gS.cvOutsCalibrated ? C_GREEN : C_RED);
+    SetPad(7, 1, gS.inputsCalibrated ? C_GREEN : C_RED);
     // Row 0: Launchpad brightness, shown as a bar
     for (int x = 0; x < 8; x++)
         SetPad(x, 0, x <= gS.brightness ? (x == gS.brightness ? C_WHITE : C_GREEN_DIM) : C_OFF);
