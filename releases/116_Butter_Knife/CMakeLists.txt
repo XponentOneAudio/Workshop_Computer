@@ -10,6 +10,8 @@ add_executable(butter_knife
     main.cpp
     launchpad.cpp
     storage.cpp
+    link.cpp
+    usb_descriptors.c
 )
 
 target_compile_options(butter_knife PRIVATE -Wdouble-promotion -Wfloat-conversion -Wall -Wextra)
@@ -23,12 +25,11 @@ target_link_libraries(butter_knife
     pico_unique_id pico_stdlib pico_multicore
     hardware_dma hardware_i2c hardware_pwm hardware_adc hardware_spi
     hardware_clocks hardware_uart hardware_flash
-    tinyusb_host tinyusb_board
+    tinyusb_device tinyusb_host tinyusb_board
 )
 
 # TinyUSB 0.18's host enumeration code (CFG_TUH_MIDI) uses audio-class
-# constants that it only includes when device mode is enabled. This card is
-# host-only, so include the header for that one file.
+# constants from a header it doesn't include itself.
 set_source_files_properties(${PICO_SDK_PATH}/lib/tinyusb/src/host/usbh.c
     PROPERTIES COMPILE_OPTIONS "-include;class/audio/audio.h")
 

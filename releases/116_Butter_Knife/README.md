@@ -15,9 +15,11 @@ Every step can have **Elektron-style parameter locks**: trig condition (probabil
 
 There are **16 patterns**, which can be chained into a **song** of up to 32 entries, and the whole project can be **saved to flash** and is reloaded at power-up.
 
+**MIDI files** can be loaded from a computer with the web editor (`editor.html`) and played by the synth voice (and drums) alongside the patterns, in time with the card's clock. The editor also **backs up and restores** everything on the card.
+
 Melodic notes go out on **MIDI channel 1** and drums on **channel 10**.
 
-> **Status: beta.** It builds and its sequencer logic has been tested on a desktop computer with simulated input, and the core features have been confirmed on a real Launchpad X and Bread & Butter. Pattern chaining and flash saving are new and not yet tried on hardware. Please report what works and what doesn't.
+> **Status: beta.** It builds and its sequencer logic has been tested on a desktop computer with simulated input, and the core features have been confirmed on a real Launchpad X and Bread & Butter. MIDI files, link mode and the web editor are new and not yet tried on hardware. Please report what works and what doesn't.
 
 ---
 
@@ -67,7 +69,7 @@ Butter Knife switches the Launchpad into Programmer mode when it connects. If bo
 | **Audio Out 1** | Gate (+5 V) while any melodic note is sounding |
 | **Audio Out 2** | Trigger when the kick (drum lane 1) plays |
 
-**Computer LEDs:** top left = step flash, top right = playing, middle left = record armed, middle right = Launchpad connected, bottom left = external clock, bottom right = MIDI activity.
+**Computer LEDs:** top left = step flash, top right = playing, middle left = record armed, middle right = Launchpad connected (in link mode: editor connected), bottom left = external clock, bottom right = MIDI activity.
 
 ---
 
@@ -214,8 +216,8 @@ The other MIDI messages from the Bread & Butter's implementation:
  row 5   length  9 – 16
  row 4   length 17 – 24
  row 3   length 25 – 32
- row 2   [Song page][Song on][Loop]
- row 1   [Save][Reload] . [result]
+ row 2   [Song page][Song on][Loop] . [File 1][File 2][File 3][File 4]
+ row 1   [Save][Reload] . [result] . . . [File loop]
 ```
 
 - **Patterns**: white = the one playing / being edited, blue = has notes, dim = empty, flashing green = queued.
@@ -226,6 +228,8 @@ The other MIDI messages from the Bread & Butter's implementation:
 - Each pattern has its **own length** (rows 6–3), melodic steps, drum steps and parameter locks. The sound, scale, drum-pad notes, mutes and MIX settings are shared by all patterns.
 - **Song on** plays the song chain instead of the selected pattern. **Loop** (on by default) repeats the song; with it off, playback stops at the end.
 - **Save**: press twice (the first press makes the pad blink). It takes about a second, during which the Launchpad doesn't respond. Afterwards the result pad lights green (saved) or red (failed).
+- **File 1–4** (magenta, lit only if the slot holds a file): choose a MIDI file to play along with the patterns; press it again to turn it off. It starts with Play, from the beginning. Chosen while playing, it starts at the start of the current pattern's next loop. It flashes while it's sounding.
+- **File loop** (on by default): repeat the file. Off: play it once per Play.
 - **Reload**: press twice. Stops playback and goes back to the last save. Red means nothing has been saved yet.
 - **At power-up** the last save is loaded automatically, and after the synth's boot pause its sounds and MIX settings are sent to it.
 
@@ -248,10 +252,48 @@ The other MIDI messages from the Bread & Butter's implementation:
 
 ---
 
+## MIDI files and backups (web editor)
+
+`editor.html` is a single web page with no install: open it in **Chrome or Edge** (double-click it, or drag it into the browser). It talks to the card over USB MIDI.
+
+### Connecting (link mode)
+
+1. Unplug the Launchpad and connect the Computer's **USB-C to your computer**.
+2. Power up (or reload) with the Butter Knife card in. The card sees it's connected to a computer and starts in **link mode**: it appears as a USB MIDI device called "Butter Knife" instead of looking for a Launchpad. The middle-right LED lights when the editor has the port open.
+   - On an older **Rev 1.0** Computer, which can't tell a computer from a Launchpad, **hold the switch down while powering up**.
+3. Press **Connect** in the editor and allow MIDI access ("system exclusive" too) when the browser asks.
+4. When you're done, unplug the computer, plug the Launchpad back in and reload the card.
+
+In link mode the card still plays: Play/Stop on the switch or in the editor, patterns, song and the chosen MIDI file all work, with the MIDI going out of the TRS jack as usual.
+
+### Loading a MIDI file
+
+- Choose a `.mid` file. The editor lists its tracks; set each to **Synth (ch 1)**, **Drums (ch 10)** or **Off**. Tracks on MIDI channel 10 default to drums, other tracks with notes to the synth.
+- Options: **name** (16 characters), **transpose** the synth tracks, **start at the first bar with notes** (skips a silent lead-in), include **pitch bend and controllers** (sustain, mod wheel, ...), include **program changes** (off by default, because they'd change the synth's sound).
+- A piano roll shows the result. Pick a slot (1–4) and press **Send to card**. A slot holds up to 16,380 events, which is plenty for most songs.
+- **Timing:** the file plays at the **card's tempo** (Main knob or external clock), not the tempo written in the file, at a resolution of 96 ticks per quarter note (24 per sequencer step). Tempo changes inside the file are ignored. The loop length is rounded up to a whole bar, using the file's time signature.
+- **Playing it:** choose the file with File 1–4 on the Pattern page, or **Play with patterns** in the editor.
+
+### Backup and restore
+
+- **Download backup** saves a `.json` file with everything: the 16 patterns, song, sounds, scale, drum notes, mutes, MIX settings and all four MIDI files. It first saves the card's current state to flash, as if you'd pressed Save.
+- **Restore backup…** writes a backup back to the card and loads it straight away. Tick **Also restore MIDI files** to replace all four slots as well (slots that were empty in the backup are cleared).
+- If a transfer is interrupted, the card is left with "nothing saved" in that area rather than half a project; whatever is in the card's memory keeps playing until you power off.
+
+### Storage
+
+| Flash area | Size | Contents |
+|---|---|---|
+| top 128 KB | about 70 KB used | the project (Save / Reload / backup) |
+| the 512 KB below it | 4 × 128 KB | MIDI file slots 1–4 |
+
+The SysEx protocol is documented at the top of `link.cpp`.
+
 ## MIDI sent
 
 - Note On / Note Off. Note Off is sent as Note On with velocity 0 so running status saves bandwidth on the 31,250 baud line.
 - Program Change, from the Sound page.
+- From a MIDI file: notes, and (if included) controllers, pitch bend and program changes, on channel 1 and/or 10. At the loop point and on Stop, its held notes are released and pitch bend / sustain reset.
 - At power-up, after a 1.5 s pause so the synth can boot: bank select 0 + program on channel 1, and bank select `0x78` (drums) + program on channel 10. If a saved project was loaded, the saved MIX settings follow (and the same is sent after a Reload).
 - From the MIX page: CC 7, 10, 11, 12, 64, 66, 91, 120, 121, 123, RPN 0 and RPN 2 (CC 101/100/6/38), and master volume SysEx (`F0 7F 7F 04 01 00 vv F7`).
 
@@ -274,5 +316,7 @@ Copy `build/butter_knife.uf2` onto the program card.
 - Parameter locks for MIX-page values (pan, reverb send) per step.
 - Use separate MIDI channels for the sequencer and live playing, so a bass line and a lead can have different sounds.
 - Several save slots (projects).
+- Assign a MIDI file per song entry.
+- Transpose MIDI files from the Launchpad.
 - Per-song tempo.
 - A second MIDI output on Pulse Out 2 + CV Out 2, using a PIO UART.

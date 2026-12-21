@@ -222,6 +222,36 @@ enum JobType : uint8_t {
     JOB_CLEAR,         // a = pattern
 };
 
+// ── MIDI files ───────────────────────────────────────────────────────
+// Four slots of 128 KB, just below the project area at the top of flash.
+// The web editor converts a Standard MIDI File into a list of timed
+// events (24 ticks per sequencer step = 96 per quarter note) and uploads
+// it; the card plays it from flash in time with its own clock.
+#ifndef PICO_FLASH_SIZE_BYTES
+#define PICO_FLASH_SIZE_BYTES (2u * 1024 * 1024)
+#endif
+#define PROJECT_REGION_SIZE (128u * 1024)
+#define PROJECT_OFFSET      (PICO_FLASH_SIZE_BYTES - PROJECT_REGION_SIZE)
+#define FILE_SLOTS          4
+#define FILE_SLOT_SIZE      (128u * 1024)
+#define FILE_BASE_OFFSET    (PROJECT_OFFSET - FILE_SLOTS * FILE_SLOT_SIZE)
+#define FILE_MAGIC          0x31464B42u      // "BKF1"
+#define FILE_TICKS_PER_STEP 24
+
+struct FileHeader {
+    uint32_t magic;
+    uint32_t count;      // events
+    uint32_t length;     // loop length in ticks (a whole number of steps)
+    uint32_t checksum;   // FNV-1a over the events
+    char     name[16];
+};
+struct FileEvent {
+    uint32_t tick;
+    uint8_t  status, d1, d2, pad;
+};
+static_assert(sizeof(FileHeader) == 32 && sizeof(FileEvent) == 8, "file layout");
+#define FILE_MAX_EVENTS ((FILE_SLOT_SIZE - sizeof(FileHeader)) / sizeof(FileEvent))
+
 struct SharedState {
     uint16_t drumMute;     // one bit per lane (global, not per pattern)
 
@@ -290,7 +320,28 @@ struct SharedState {
     uint32_t melSounding[4];   // melodic notes currently on (any source)
     uint16_t drumFlash;        // lanes currently sounding
 
-    uint8_t  lpConnected;      // written by core 1
+    uint8_t  lpConnected;      // written by core 1 (link mode: computer connected)
+
+    // ── MIDI file player ─────────────────────────────────────────────
+    uint8_t  fileSel;          // 0 = none, 1..4 = slot playing with the patterns
+    uint8_t  fileLoop;         // 1 = loop the file, 0 = play it once
+    uint8_t  fileValid;        // bit per slot holding a valid file (core 1 / boot)
+    uint32_t fileCount[FILE_SLOTS];
+    uint32_t fileLen[FILE_SLOTS];
+    char     fileName[FILE_SLOTS][16];
+    uint8_t  fileActive;       // a file is sounding right now (for LEDs)
+
+    // ── Flash access handshake ───────────────────────────────────────
+    // Core 0 reads MIDI files straight from flash, so before core 1 erases
+    // or programs anything it raises flashBusy, bumps flashReq, and waits
+    // until core 0 echoes flashReq into flashAck at the start of a sample
+    // in which it saw flashBusy (and so stays off flash).
+    volatile uint8_t flashBusy;
+    volatile uint8_t flashReq;
+    volatile uint8_t flashAck;
+
+    uint8_t  linkMode;         // 1 = USB device for the web editor (no Launchpad)
+    uint8_t  switchDown;       // panel switch held down (core 0 → core 1)
 };
 
 extern volatile SharedState gS;
@@ -320,6 +371,8 @@ enum EventType : uint8_t {
     EV_PAD        = 1,   // d1 = note 11..88, d2 = velocity (0 = release)
     EV_BUTTON     = 2,   // d1 = CC number,   d2 = value     (0 = release)
     EV_DISCONNECT = 3,   // Launchpad unplugged
+    EV_TRANSPORT  = 4,   // d1 = 0 stop, 1 play          (web editor)
+    EV_FILE       = 5,   // d1 = 0..4 file, d2 = loop    (web editor)
 };
 
 #define EVENT_QUEUE_SIZE 128   // power of two

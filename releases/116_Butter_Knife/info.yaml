@@ -17,6 +17,8 @@ tags:
   - probability
   - parameter-locks
   - song-mode
+  - midi-file
+  - web-midi
 
 summary: |
   Turns a Novation Launchpad X (or Mini MK3), plugged into the USB-C port, into a polyphonic melodic
@@ -28,6 +30,9 @@ summary: |
   micro-timing and retrig (chance, number of hits, rate). A MIX page sends volume, pan, expression,
   reverb, bend range, tuning, master volume, hold and sostenuto. 16 patterns can be chained into a
   song of up to 32 entries, and the whole project is saved to flash and reloaded at power-up.
+  Plugged into a computer instead, the card becomes a USB MIDI device for the included web editor
+  (editor.html), which loads MIDI files for the synth to play along with the patterns and backs up
+  or restores everything on the card.
 
 uf2:
   - path: butter_knife.uf2

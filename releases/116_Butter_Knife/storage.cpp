@@ -12,12 +12,13 @@
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 #include "pico/platform.h"
+#include "pico/time.h"
 
 namespace {
 
 const uint32_t MAGIC        = 0x314E4B42;   // "BKN1"
-const uint32_t REGION_SIZE  = 128 * 1024;
-const uint32_t FLASH_OFFSET = PICO_FLASH_SIZE_BYTES - REGION_SIZE;
+const uint32_t REGION_SIZE  = PROJECT_REGION_SIZE;
+const uint32_t FLASH_OFFSET = PROJECT_OFFSET;
 
 struct Header {
     uint32_t magic;
@@ -96,14 +97,46 @@ uint8_t sector[FLASH_SECTOR_SIZE];
 
 }  // namespace
 
-// Erase (if `erase`) and program one sector with interrupts off on this
-// core. Core 0 carries on: it runs entirely from RAM.
+// Core 0 runs from RAM, but its MIDI file player reads flash. Ask it to
+// keep off (see SharedState::flashBusy) for the duration of each operation.
+static uint32_t FlashOpBegin()
+{
+    gS.flashBusy = 1;
+    __dmb();
+    uint8_t req = (uint8_t)(gS.flashReq + 1);
+    gS.flashReq = req;
+    __dmb();
+    uint32_t t0 = time_us_32();
+    while (gS.flashAck != req && time_us_32() - t0 < 10000) {}
+    return save_and_disable_interrupts();
+}
+
+static void FlashOpEnd(uint32_t irq)
+{
+    restore_interrupts(irq);
+    __dmb();
+    gS.flashBusy = 0;
+}
+
+// Erase (if `erase`) and program one 4 KB sector at an absolute flash offset.
+static void WriteSectorAt(uint32_t flashOffset, const uint8_t* data, bool erase)
+{
+    uint32_t irq = FlashOpBegin();
+    if (erase) flash_range_erase(flashOffset, FLASH_SECTOR_SIZE);
+    flash_range_program(flashOffset, data, FLASH_SECTOR_SIZE);
+    FlashOpEnd(irq);
+}
+
+static void EraseSectorAt(uint32_t flashOffset)
+{
+    uint32_t irq = FlashOpBegin();
+    flash_range_erase(flashOffset, FLASH_SECTOR_SIZE);
+    FlashOpEnd(irq);
+}
+
 static void WriteSector(uint32_t start, bool erase)
 {
-    uint32_t irq = save_and_disable_interrupts();
-    if (erase) flash_range_erase(FLASH_OFFSET + start, FLASH_SECTOR_SIZE);
-    flash_range_program(FLASH_OFFSET + start, sector, FLASH_SECTOR_SIZE);
-    restore_interrupts(irq);
+    WriteSectorAt(FLASH_OFFSET + start, sector, erase);
 }
 
 static const Header* FlashHeader()
@@ -128,11 +161,7 @@ bool ProjectSave()
 
     // 1. Erase sector 0 (the header) so a power cut part-way leaves
     //    "no project" rather than a corrupt one.
-    {
-        uint32_t irq = save_and_disable_interrupts();
-        flash_range_erase(FLASH_OFFSET, FLASH_SECTOR_SIZE);
-        restore_interrupts(irq);
-    }
+    EraseSectorAt(FLASH_OFFSET);
 
     // 2. The rest of the payload, sector by sector.
     for (uint32_t s = 1; s < sectors; s++) {
@@ -208,4 +237,148 @@ bool ProjectLoad()
     }
     gS.projectLoaded = 1;
     return true;
+}
+
+// ── Project image (for the web editor's backup) ──────────────────────
+uint32_t ProjectImageSize() { return sizeof(Header) + PAYLOAD; }
+
+bool ProjectImageValid()
+{
+    const Header& h = *FlashHeader();
+    if (!HeaderValid(h)) return false;
+    const uint8_t* payload = (const uint8_t*)(XIP_BASE + FLASH_OFFSET + sizeof(Header));
+    return Checksum(payload, PAYLOAD, 2166136261u) == h.checksum;
+}
+
+// ── MIDI file slots ──────────────────────────────────────────────────
+static uint32_t SlotOffset(int slot) { return FILE_BASE_OFFSET + (uint32_t)slot * FILE_SLOT_SIZE; }
+
+static bool SlotValid(int slot, FileHeader* out)
+{
+    const FileHeader* h = (const FileHeader*)(XIP_BASE + SlotOffset(slot));
+    if (h->magic != FILE_MAGIC || h->count > FILE_MAX_EVENTS) return false;
+    const uint8_t* ev = (const uint8_t*)(h + 1);
+    if (Checksum(ev, h->count * sizeof(FileEvent), 2166136261u) != h->checksum) return false;
+    if (out) memcpy(out, h, sizeof *out);
+    return true;
+}
+
+void FilesScan()
+{
+    uint8_t valid = 0;
+    for (int s = 0; s < FILE_SLOTS; s++) {
+        FileHeader h;
+        if (SlotValid(s, &h)) {
+            valid |= (uint8_t)(1u << s);
+            gS.fileCount[s] = h.count;
+            gS.fileLen[s] = h.length;
+            for (int i = 0; i < 16; i++) gS.fileName[s][i] = (char)(h.name[i] & 0x7F);
+        } else {
+            gS.fileCount[s] = 0;
+            gS.fileLen[s] = 0;
+            for (int i = 0; i < 16; i++) gS.fileName[s][i] = 0;
+        }
+    }
+    __dmb();
+    gS.fileValid = valid;
+}
+
+uint32_t FileImageSize(int slot)
+{
+    if (!((gS.fileValid >> slot) & 1u)) return 0;
+    return sizeof(FileHeader) + gS.fileCount[slot] * sizeof(FileEvent);
+}
+
+const uint8_t* RegionFlash(int region)
+{
+    return (const uint8_t*)(XIP_BASE + (region == 0 ? FLASH_OFFSET : SlotOffset(region - 1)));
+}
+
+// ── Writing a region in chunks ───────────────────────────────────────
+// Sector 0 holds the header. It's erased at the start (so an interrupted
+// transfer leaves nothing valid) and programmed last, from RAM.
+namespace {
+struct RegionWriter {
+    bool     active = false;
+    int      region = 0;
+    uint32_t base = 0, total = 0, received = 0;
+    int      curSector = -1;
+    uint8_t  sec0[FLASH_SECTOR_SIZE];
+    uint8_t* cur = sector;               // shared with ProjectSave (never at the same time)
+} rw;
+
+void FlushCur()
+{
+    if (rw.curSector > 0)
+        WriteSectorAt(rw.base + (uint32_t)rw.curSector * FLASH_SECTOR_SIZE, rw.cur, true);
+    rw.curSector = -1;
+}
+}  // namespace
+
+bool RegionBegin(int region, uint32_t total)
+{
+    rw.active = false;
+    if (region < 0 || region > FILE_SLOTS) return false;
+    uint32_t max = region == 0 ? REGION_SIZE : FILE_SLOT_SIZE;
+    if (total < 16 || total > max) return false;
+    if (region > 0) {                    // stop the player using this slot
+        gS.fileValid &= (uint8_t)~(1u << (region - 1));
+        __dmb();
+    }
+    rw.region = region;
+    rw.base = region == 0 ? FLASH_OFFSET : SlotOffset(region - 1);
+    rw.total = total;
+    rw.received = 0;
+    rw.curSector = -1;
+    memset(rw.sec0, 0xFF, sizeof rw.sec0);
+    EraseSectorAt(rw.base);
+    rw.active = true;
+    return true;
+}
+
+bool RegionData(uint32_t offset, const uint8_t* data, uint32_t n)
+{
+    if (!rw.active || offset != rw.received || offset + n > rw.total) return false;
+    while (n) {
+        uint32_t sec = offset / FLASH_SECTOR_SIZE;
+        uint32_t in = offset % FLASH_SECTOR_SIZE;
+        uint32_t k = FLASH_SECTOR_SIZE - in;
+        if (k > n) k = n;
+        if (sec == 0) {
+            memcpy(rw.sec0 + in, data, k);
+        } else {
+            if ((int)sec != rw.curSector) {
+                FlushCur();
+                rw.curSector = (int)sec;
+                memset(rw.cur, 0xFF, FLASH_SECTOR_SIZE);
+            }
+            memcpy(rw.cur + in, data, k);
+        }
+        offset += k; data += k; n -= k;
+    }
+    rw.received = offset;
+    return true;
+}
+
+// Finish: returns true if what's now in flash is valid. A project is
+// loaded into RAM straight away (the caller must have stopped playback).
+bool RegionEnd()
+{
+    if (!rw.active) return false;
+    rw.active = false;
+    if (rw.received != rw.total) return false;
+    FlushCur();
+    WriteSectorAt(rw.base, rw.sec0, false);    // erased in RegionBegin
+    if (rw.region == 0) return ProjectLoad();
+    FilesScan();
+    return (gS.fileValid >> (rw.region - 1)) & 1u;
+}
+
+void RegionErase(int region)
+{
+    if (region < 1 || region > FILE_SLOTS) return;
+    gS.fileValid &= (uint8_t)~(1u << (region - 1));
+    __dmb();
+    EraseSectorAt(SlotOffset(region - 1));
+    FilesScan();
 }

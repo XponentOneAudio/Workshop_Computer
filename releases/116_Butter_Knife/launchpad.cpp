@@ -501,6 +501,16 @@ static void RenderPatternPage(void)
     SetPad(1, 0, C_ORANGE);                                       // Song page
     SetPad(1, 1, gS.songMode ? C_ORANGE : C_ORANGE_DIM);          // Song on
     SetPad(1, 2, gS.songLoop ? C_CYAN : C_CYAN_DIM);              // Loop
+    // MIDI files 1-4 (uploaded from the web editor) and File loop.
+    for (int f = 0; f < FILE_SLOTS; f++) {
+        uint8_t col = C_OFF;
+        if (gS.fileSel == f + 1)
+            col = gS.fileActive ? ((s_nowMs / 250) & 1 ? C_MAGENTA : C_PINK) : C_MAGENTA;
+        else if ((gS.fileValid >> f) & 1u)
+            col = C_MAGENTA_DIM;
+        SetPad(1, 4 + f, col);
+    }
+    SetPad(0, 7, gS.fileLoop ? C_MAGENTA : C_MAGENTA_DIM);        // File loop
     bool blink = (s_nowMs / 200) & 1;
     bool busy = gS.job == JOB_SAVE || gS.job == JOB_LOAD;
     uint8_t save = C_RED_DIM, load = C_YELLOW_DIM;

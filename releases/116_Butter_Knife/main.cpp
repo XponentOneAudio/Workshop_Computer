@@ -15,6 +15,7 @@
 #include "shared.h"
 #include "launchpad.h"
 #include "storage.h"
+#include "link.h"
 
 #include "pico/multicore.h"
 #include "hardware/uart.h"
@@ -54,6 +55,7 @@ public:
         gS.curPat       = 0;
         gS.queuedPat    = -1;
         gS.songLoop     = 1;
+        gS.fileLoop     = 1;
         gS.mode         = MODE_SEQ;
         gS.page         = PAGE_NONE;
         gS.scale        = 1;                     // natural minor
@@ -93,10 +95,17 @@ public:
         ClearMask(melSuppress);
     }
 
+    bool UsbToComputer()        { return USBPowerState() == UFP; }
+    bool UsbDetectUnsupported() { return USBPowerState() == Unsupported; }
+
 protected:
     void ProcessSample() override
     {
         if (!started) Start();
+
+        // Core 1 is about to erase / program flash: stay off it this sample.
+        flashHold = gS.flashBusy;
+        if (flashHold) gS.flashAck = gS.flashReq;
 
         PollControls();
         for (int i = 0; i < 4 && gEvents.tail != gEvents.head; i++) {
@@ -108,6 +117,7 @@ protected:
         }
         nowSamples++;
         RunClock();
+        FileRun(false);
         RunEvents();
         UpdateOutputs();
         PumpUart();
@@ -258,6 +268,7 @@ private:
         drumVel = (uint8_t)(30 + ((KnobVal(Y) * 97) >> 12));
 
         Switch sw = SwitchVal();
+        gS.switchDown = sw == Down;
         if (sw != lastSwitch) {
             if (sw == Up) StartPlaying();
             else if (sw == Middle && lastSwitch == Up) StopPlaying();
@@ -326,6 +337,7 @@ private:
         if (!gS.playing) return;
         gS.playing = 0;
         SeqAllOff();
+        FileStop();
     }
 
     int NextStep() const
@@ -490,6 +502,159 @@ private:
     }
 
     // Stop everything the sequencer is playing or has queued.
+    // ── MIDI file player ─────────────────────────────────────────────
+    // Plays a slot straight from flash, alongside the patterns, in time
+    // with the sequencer clock: 24 file ticks per step.
+    bool     flashHold = false;      // core 1 is writing flash this sample
+    bool     fileOn = false;         // a file is running
+    bool     filePending = false;    // chosen while playing: start at the next loop
+    uint8_t  fileSlot = 0;
+    uint32_t fileIdx = 0;            // next event
+    uint32_t fileSteps = 0;          // whole steps played since the file (re)started
+    uint32_t fileLenSteps = 1;
+    uint32_t fileNotes[2][4] = {};   // notes sounding: [0] channel 1, [1] channel 10
+    uint8_t  fileBent = 0, fileSustain = 0;
+
+    const FileEvent* FileEvents(int slot) const
+    {
+        return (const FileEvent*)(XIP_BASE + FILE_BASE_OFFSET + (uint32_t)slot * FILE_SLOT_SIZE
+                                  + sizeof(FileHeader));
+    }
+
+    void FileAllOff()
+    {
+        for (int t = 0; t < 2; t++) {
+            const uint8_t ch = t ? DRUM_CHANNEL : MEL_CHANNEL;
+            for (int w = 0; w < 4; w++) {
+                uint32_t m = fileNotes[t][w];
+                fileNotes[t][w] = 0;
+                while (m) {
+                    int b = __builtin_ctz(m);
+                    m &= m - 1;
+                    NoteOff(ch, (uint8_t)(w * 32 + b));
+                }
+            }
+            if ((fileBent >> t) & 1u)    Msg((uint8_t)(0xE0 | ch), 0, 64);   // bend centre
+            if ((fileSustain >> t) & 1u) CC(ch, 64, 0);
+        }
+        fileBent = fileSustain = 0;
+    }
+
+    void FileStop()
+    {
+        if (fileOn) FileAllOff();
+        fileOn = false;
+        filePending = false;
+        gS.fileActive = 0;
+    }
+
+    void FileStart()
+    {
+        FileStop();
+        int sel = gS.fileSel;
+        if (sel < 1 || sel > FILE_SLOTS || !((gS.fileValid >> (sel - 1)) & 1u)) return;
+        fileSlot = (uint8_t)(sel - 1);
+        fileIdx = 0;
+        fileSteps = 0;
+        uint32_t len = gS.fileLen[fileSlot];
+        fileLenSteps = (len + FILE_TICKS_PER_STEP - 1) / FILE_TICKS_PER_STEP;
+        if (fileLenSteps < 1) fileLenSteps = 1;
+        fileOn = true;
+        gS.fileActive = 1;
+    }
+
+    // Called by Tick() just before each new step.
+    void FileStepBoundary(bool restart, bool loopStart)
+    {
+        if (restart || (filePending && loopStart)) {
+            FileStart();
+            return;
+        }
+        if (!fileOn) return;
+        FileRun(true);                   // anything left in the step just ending
+        if (++fileSteps >= fileLenSteps) {
+            FileAllOff();
+            if (gS.fileLoop) {
+                fileSteps = 0;
+                fileIdx = 0;
+            } else {
+                fileOn = false;
+                gS.fileActive = 0;
+            }
+        }
+    }
+
+    // Send the events that are due. `flush`: everything up to the end of
+    // the current step (called at the step boundary).
+    void FileRun(bool flush)
+    {
+        if (!fileOn || !gS.playing || flashHold) return;
+        if (!((gS.fileValid >> fileSlot) & 1u) || gS.fileSel != fileSlot + 1) {
+            FileStop();
+            return;
+        }
+        uint32_t frac = FILE_TICKS_PER_STEP - 1;
+        if (!flush) {
+            frac = (uint32_t)sinceTick * FILE_TICKS_PER_STEP / (uint32_t)(period > 0 ? period : 1);
+            if (frac > FILE_TICKS_PER_STEP - 1) frac = FILE_TICKS_PER_STEP - 1;
+        }
+        const uint32_t due = fileSteps * FILE_TICKS_PER_STEP + frac;
+        const uint32_t count = gS.fileCount[fileSlot];
+        const FileEvent* ev = FileEvents(fileSlot);
+        // A few per sample keeps the interrupt short; the MIDI line is far
+        // slower than this anyway.
+        for (int n = flush ? 64 : 4; n > 0 && fileIdx < count; n--) {
+            const FileEvent e = ev[fileIdx];
+            if (e.tick > due) break;
+            fileIdx++;
+            FileEmit(e.status, e.d1 & 0x7F, e.d2 & 0x7F);
+        }
+    }
+
+    void FileEmit(uint8_t status, uint8_t d1, uint8_t d2)
+    {
+        const uint8_t ch = status & 0x0F;
+        if (ch != MEL_CHANNEL && ch != DRUM_CHANNEL) return;
+        const int t = ch == DRUM_CHANNEL;
+        switch (status & 0xF0) {
+            case 0x90:
+                if (d2) {
+                    if (Test(fileNotes[t], d1)) NoteOff(ch, d1);   // retrigger
+                    NoteOn(ch, d1, d2);
+                    Set(fileNotes[t], d1);
+                    if (!t) SetPitchCV(d1);
+                    break;
+                }
+                [[fallthrough]];
+            case 0x80:
+                if (Test(fileNotes[t], d1)) {
+                    Clr(fileNotes[t], d1);
+                    NoteOff(ch, d1);
+                }
+                break;
+            case 0xB0:
+                if (d1 == 64) fileSustain |= (uint8_t)(1u << t);
+                CC(ch, d1, d2);
+                break;
+            case 0xC0: Program(ch, d1); break;
+            case 0xE0:
+                fileBent |= (uint8_t)(1u << t);
+                Msg((uint8_t)(0xE0 | ch), d1, d2);
+                break;
+            default: break;
+        }
+    }
+
+    // Choose a file (0 = none). While playing, a new file starts at the
+    // start of the next pattern loop so it lines up with the bar.
+    void SetFile(int sel)
+    {
+        if (sel < 0 || sel > FILE_SLOTS) return;
+        FileStop();
+        gS.fileSel = (uint8_t)sel;
+        if (sel && gS.playing) filePending = true;
+    }
+
     void SeqAllOff()
     {
         evCount = 0;
@@ -672,6 +837,7 @@ private:
                 if (np != gS.curPat) { gS.curPat = (uint8_t)np; loopCount = 0; }
                 else                 loopCount++;
             }
+            FileStepBoundary(restart, next == 0);
             gS.step = (uint8_t)next;
             pendingReset = false;
 
@@ -822,6 +988,11 @@ quantised:
             if (d2) PadPress(d1, d2); else PadRelease(d1);
         } else if (type == EV_BUTTON) {
             Button(d1, d2 > 0);
+        } else if (type == EV_TRANSPORT) {
+            if (d1) StartPlaying(); else StopPlaying();
+        } else if (type == EV_FILE) {
+            gS.fileLoop = d2 ? 1 : 0;
+            if (d1 != gS.fileSel) SetFile(d1);
         } else if (type == EV_DISCONNECT) {
             for (int i = 0; i < 100; i++) if (padSrc[i]) PadRelease((uint8_t)i);
             gS.clearHeld = 0;
@@ -1116,8 +1287,8 @@ quantised:
 
     // ── Pattern page ─────────────────────────────────────────────────
     // Rows 8-7: patterns 1-16.   Rows 6-3: length 1-32.
-    // Row 2: [Song page] [Song on/off] [Loop]
-    // Row 1: [Save] [Reload]  (press twice to confirm)
+    // Row 2: [Song page] [Song on/off] [Loop] . [File 1] [File 2] [File 3] [File 4]
+    // Row 1: [Save] [Reload]  (press twice to confirm) ... [File loop]
     void ClampPages()
     {
         int maxSeqPage = (PAT.length - 1) / 8;
@@ -1187,6 +1358,11 @@ quantised:
             if (c == 0) gS.page = PAGE_SONG;
             else if (c == 1) SetSongMode(!gS.songMode);
             else if (c == 2) gS.songLoop ^= 1;
+            else if (c >= 4) {                       // MIDI files 1-4
+                int f = c - 3;
+                if (gS.fileSel == f) SetFile(0);
+                else if ((gS.fileValid >> (f - 1)) & 1u) SetFile(f);
+            }
             return;
         }
         // Bottom row: Save / Reload.
@@ -1201,6 +1377,7 @@ quantised:
             if (PostJob(JOB_LOAD)) gS.loadArmed = 0;
         } else {
             gS.saveArmed = gS.loadArmed = 0;
+            if (c == 7) gS.fileLoop ^= 1;
         }
     }
 
@@ -1543,9 +1720,18 @@ quantised:
     }
 };
 
+static bool sUsbDetectUnsupported = false;
+
 static void core1_entry()
 {
-    LaunchpadCore1Main();
+    // Rev 1.0 boards can't tell a computer from a Launchpad: hold the
+    // switch down at power-up for link mode.
+    if (sUsbDetectUnsupported) {
+        sleep_ms(300);                 // let core 0 read the switch
+        if (gS.switchDown) gS.linkMode = 1;
+    }
+    if (gS.linkMode) LinkCore1Main();
+    else             LaunchpadCore1Main();
 }
 
 int main()
@@ -1557,6 +1743,12 @@ int main()
     // local it overflowed into core 1's stack and broke the USB host.
     static ButterKnife card;
     ProjectLoad();          // last saved project, if there is one
+    FilesScan();            // MIDI files uploaded from the web editor
+
+    // Plugged into a computer (rather than powering a Launchpad)? Then be a
+    // USB MIDI device for the web editor instead of hosting the Launchpad.
+    gS.linkMode = card.UsbToComputer();
+    sUsbDetectUnsupported = card.UsbDetectUnsupported();
 
     // ComputerCard set GPIO 8 up as a plain output for Pulse Out 1.
     // Hand it to UART1 TX instead. The pulse output stage inverts, so

@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Butter Knife Editor</title>
+<style>
+  :root {
+    --bg: #f4f1ea; --panel: #fffdf8; --ink: #1f1d1a; --muted: #6d675e; --line: #ddd6c8;
+    --accent: #c9792b; --accent-ink: #fff; --ok: #2f8a4c; --bad: #b8402f; --synth: #3f6fb5; --drum: #c9792b;
+    --chip: #efe9dd;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #171614; --panel: #201f1c; --ink: #ece7dd; --muted: #a39b8e; --line: #37342f;
+      --accent: #e0954a; --accent-ink: #1a1307; --ok: #5cbf7b; --bad: #e36b57; --synth: #7aa3e6; --drum: #e0954a;
+      --chip: #2b2925;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 24px 16px 48px; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+  h1 { font-size: 22px; margin: 0; letter-spacing: .2px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  .muted { color: var(--muted); }
+  .small { font-size: 13px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  button, select, input[type=text], input[type=number] {
+    font: inherit; color: var(--ink); background: var(--chip); border: 1px solid var(--line);
+    border-radius: 7px; padding: 6px 12px; }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+  input[type=number] { width: 72px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .status { display: inline-flex; align-items: center; gap: 8px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); }
+  .dot.on { background: var(--ok); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); font-weight: 600; }
+  td.num { font-variant-numeric: tabular-nums; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; background: var(--chip); }
+  .tag.sel { background: var(--accent); color: var(--accent-ink); }
+  progress { width: 100%; height: 10px; accent-color: var(--accent); }
+  #log { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; max-height: 160px; overflow: auto;
+         white-space: pre-wrap; color: var(--muted); margin: 0; }
+  #roll { width: 100%; height: 160px; background: var(--chip); border-radius: 7px; display: block; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 720px) { .grid2 { grid-template-columns: 1fr; } .hide-sm { display: none; } }
+  .scroll { overflow-x: auto; }
+  label.inline { display: inline-flex; align-items: center; gap: 6px; }
+  .legend { display: inline-flex; gap: 12px; font-size: 12px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Butter Knife</h1>
+    <span class="muted">MIDI files and backups</span>
+  </header>
+
+  <section>
+    <div class="row" style="justify-content: space-between">
+      <div class="status"><span class="dot" id="dot"></span><span id="connText">Not connected</span></div>
+      <div class="row">
+        <button id="connectBtn" class="primary">Connect</button>
+      </div>
+    </div>
+    <p class="small muted" style="margin: 10px 0 0">
+      Plug the Workshop Computer's USB-C into this computer (no Launchpad), power it up with the Butter Knife card,
+      then press Connect. Needs Chrome or Edge. On an older (Rev 1.0) Computer, hold the switch down while powering up.
+    </p>
+  </section>
+
+  <section>
+    <div class="row" style="justify-content: space-between; margin-bottom: 8px">
+      <h2 style="margin:0">On the card</h2>
+      <div class="row">
+        <button id="playBtn" disabled>Play</button>
+        <label class="inline small"><input type="checkbox" id="loopChk" disabled checked> Loop file</label>
+      </div>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Slot</th><th>Name</th><th class="hide-sm">Events</th><th>Length</th><th></th></tr></thead>
+        <tbody id="slots"></tbody>
+      </table>
+    </div>
+    <p class="small muted" style="margin: 10px 0 0" id="projText"></p>
+  </section>
+
+  <section id="importSec">
+    <h2>Load a MIDI file</h2>
+    <div class="row" style="margin-bottom: 12px">
+      <input type="file" id="fileIn" accept=".mid,.midi,audio/midi">
+      <span class="small muted" id="fileInfo"></span>
+    </div>
+    <div id="importBody" hidden>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Track</th><th class="hide-sm">Channels</th><th>Notes</th><th>Send to</th></tr></thead>
+          <tbody id="tracks"></tbody>
+        </table>
+      </div>
+      <div class="grid2" style="margin-top: 14px">
+        <div>
+          <div class="row" style="margin-bottom: 8px">
+            <label class="inline">Name <input type="text" id="nameIn" maxlength="16" size="16"></label>
+          </div>
+          <div class="row" style="margin-bottom: 8px">
+            <label class="inline">Transpose synth <input type="number" id="transIn" value="0" min="-48" max="48"></label>
+          </div>
+          <div class="row" style="margin-bottom: 8px">
+            <label class="inline"><input type="checkbox" id="trimChk" checked> Start at the first bar with notes</label>
+          </div>
+          <div class="row" style="margin-bottom: 8px">
+            <label class="inline"><input type="checkbox" id="ctlChk" checked> Pitch bend and controllers</label>
+          </div>
+          <div class="row">
+            <label class="inline"><input type="checkbox" id="pcChk"> Program changes (changes the synth's sound)</label>
+          </div>
+        </div>
+        <div>
+          <canvas id="roll"></canvas>
+          <div class="row small" style="justify-content: space-between; margin-top: 6px">
+            <span class="legend"><span><i style="background: var(--synth)"></i>Synth, ch 1</span><span><i style="background: var(--drum)"></i>Drums, ch 10</span></span>
+            <span class="muted" id="convInfo"></span>
+          </div>
+        </div>
+      </div>
+      <div class="row" style="margin-top: 14px">
+        <label class="inline">Slot
+          <select id="slotSel"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select>
+        </label>
+        <button id="uploadBtn" class="primary" disabled>Send to card</button>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Backup</h2>
+    <p class="small muted" style="margin-top: 0">
+      A backup holds everything on the card: all 16 patterns, the song, sounds, scale, drum notes, mix settings and the four MIDI files.
+      Making one also saves the card's current state to its flash, as if you'd pressed Save.
+    </p>
+    <div class="row">
+      <button id="backupBtn" disabled>Download backup</button>
+      <button id="restoreBtn" disabled>Restore backup…</button>
+      <input type="file" id="restoreIn" accept=".json,application/json" hidden>
+      <label class="inline small"><input type="checkbox" id="restoreFilesChk" checked> Also restore MIDI files (replaces all 4 slots)</label>
+    </div>
+  </section>
+
+  <section>
+    <div class="row" style="justify-content: space-between">
+      <h2 style="margin:0" id="busyText">Ready</h2>
+    </div>
+    <progress id="prog" value="0" max="1" style="margin: 10px 0"></progress>
+    <pre id="log"></pre>
+  </section>
+</main>
+
+<!-- Protocol and MIDI-file conversion. No DOM access in here, so it can be
+     tested outside the browser. Must match link.cpp / shared.h. -->
+<script id="core">
+const BK = {
+  HDR: [0xF0, 0x7D, 0x42, 0x4B],
+  CMD: { HELLO: 1, READ: 2, BEGIN: 3, DATA: 4, END: 5, ERASE: 6, TRANSPORT: 7, FILE: 8 },
+  RSP: { INFO: 0x41, DATA: 0x42, END: 0x43, ACK: 0x44 },
+  FILE_SLOTS: 4,
+  FILE_MAGIC: 0x31464B42,
+  FILE_SLOT_SIZE: 128 * 1024,
+  FILE_MAX_EVENTS: (128 * 1024 - 32) / 8,
+  TPQ: 96,                      // card ticks per quarter note (24 per step)
+  CHUNK: 256,
+
+  num(v, bytes) { const o = []; for (let i = 0; i < bytes; i++) { o.push(v & 0x7F); v = Math.floor(v / 128); } return o; },
+  getNum(a, off, bytes) { let v = 0; for (let i = bytes - 1; i >= 0; i--) v = v * 128 + (a[off + i] & 0x7F); return v; },
+
+  pack(bytes) {
+    const o = [];
+    for (let i = 0; i < bytes.length; i += 7) {
+      const k = Math.min(7, bytes.length - i);
+      let hi = 0;
+      for (let j = 0; j < k; j++) hi |= (bytes[i + j] >> 7) << j;
+      o.push(hi);
+      for (let j = 0; j < k; j++) o.push(bytes[i + j] & 0x7F);
+    }
+    return o;
+  },
+  unpack(a, off, end) {
+    const o = [];
+    for (let i = off; i < end;) {
+      const hi = a[i++];
+      for (let j = 0; j < 7 && i < end; j++) o.push(a[i++] | (((hi >> j) & 1) << 7));
+    }
+    return o;
+  },
+
+  msg(cmd, args = []) { return [...BK.HDR, cmd, ...args, 0xF7]; },
+
+  // Parse a card → editor message. Returns null if it isn't one of ours.
+  parse(d) {
+    if (d.length < 6 || d[d.length - 1] !== 0xF7) return null;
+    for (let i = 0; i < 4; i++) if (d[i] !== BK.HDR[i]) return null;
+    const cmd = d[4], p = 5, end = d.length - 1;
+    if (cmd === BK.RSP.INFO) {
+      const info = { version: d[p], projectSaved: !!d[p + 1], playing: !!d[p + 2], fileSel: d[p + 3], fileLoop: !!d[p + 4], slots: [] };
+      let q = p + 5;
+      for (let s = 0; s < BK.FILE_SLOTS; s++) {
+        const valid = !!d[q];
+        const count = BK.getNum(d, q + 1, 3), length = BK.getNum(d, q + 4, 4);
+        let name = '';
+        for (let i = 0; i < 16; i++) { const c = d[q + 8 + i]; if (c) name += String.fromCharCode(c); }
+        info.slots.push({ valid, count, length, name });
+        q += 24;
+      }
+      return { type: 'info', info };
+    }
+    if (cmd === BK.RSP.DATA) return { type: 'data', region: d[p], offset: BK.getNum(d, p + 1, 3), bytes: BK.unpack(d, p + 4, end) };
+    if (cmd === BK.RSP.END)  return { type: 'end', region: d[p], size: BK.getNum(d, p + 1, 3), status: d[p + 4] };
+    if (cmd === BK.RSP.ACK)  return { type: 'ack', cmd: d[p], status: d[p + 1], offset: BK.getNum(d, p + 2, 3) };
+    return null;
+  },
+
+  fnv(bytes, h = 2166136261) {
+    for (let i = 0; i < bytes.length; i++) { h ^= bytes[i]; h = Math.imul(h, 16777619) >>> 0; }
+    return h >>> 0;
+  },
+
+  // ── Standard MIDI File parser ──────────────────────────────────────
+  parseSMF(buf) {
+    const d = new Uint8Array(buf);
+    let p = 0;
+    const str = n => { let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(d[p + i]); return s; };
+    const u32 = () => { const v = (d[p] << 24 | d[p + 1] << 16 | d[p + 2] << 8 | d[p + 3]) >>> 0; p += 4; return v; };
+    const u16 = () => { const v = d[p] << 8 | d[p + 1]; p += 2; return v; };
+    // RIFF-wrapped (.rmi) files: skip to the MThd chunk.
+    if (str(4) === 'RIFF') { const i = [...d].findIndex((b, k) => b === 0x4D && d[k + 1] === 0x54 && d[k + 2] === 0x68 && d[k + 3] === 0x64); if (i < 0) throw new Error('No MIDI data in this RIFF file'); p = i; }
+    if (str(4) !== 'MThd') throw new Error('Not a Standard MIDI File');
+    p += 4;
+    const headerLen = u32();
+    const format = u16(), ntrks = u16(), division = u16();
+    p += headerLen - 6;
+    if (division & 0x8000) throw new Error('SMPTE-timed MIDI files are not supported');
+    const tracks = [];
+    let tempo = 500000, timeSig = [4, 4], gotTempo = false, gotSig = false;
+    for (let t = 0; t < ntrks && p + 8 <= d.length; t++) {
+      const id = str(4); p += 4;
+      const len = u32();
+      const end = Math.min(p + len, d.length);
+      if (id !== 'MTrk') { p = end; t--; continue; }
+      const tr = { name: '', events: [], channels: new Set(), notes: 0 };
+      let tick = 0, status = 0;
+      const vlq = () => { let v = 0, b; do { b = d[p++]; v = v * 128 + (b & 0x7F); } while (b & 0x80 && p < end); return v; };
+      while (p < end) {
+        tick += vlq();
+        let b = d[p];
+        if (b & 0x80) { p++; } else { b = status; }
+        if (b === 0xFF) {
+          const type = d[p++]; const l = vlq();
+          if (type === 0x03 && !tr.name) tr.name = new TextDecoder('latin1').decode(d.slice(p, p + l)).trim();
+          if (type === 0x51 && !gotTempo) { tempo = d[p] << 16 | d[p + 1] << 8 | d[p + 2]; gotTempo = true; }
+          if (type === 0x58 && !gotSig) { timeSig = [d[p], 1 << d[p + 1]]; gotSig = true; }
+          p += l;
+          if (type === 0x2F) break;
+          continue;
+        }
+        if (b === 0xF0 || b === 0xF7) { const l = vlq(); p += l; continue; }
+        if (b < 0x80) { p++; continue; }            // junk: skip a byte
+        status = b;
+        const type = b & 0xF0, ch = b & 0x0F;
+        const two = type !== 0xC0 && type !== 0xD0;
+        const d1 = d[p++], d2 = two ? d[p++] : 0;
+        tr.channels.add(ch + 1);
+        if (type === 0x90 && d2) tr.notes++;
+        tr.events.push({ tick, type, ch, d1, d2 });
+      }
+      p = end;
+      tracks.push(tr);
+    }
+    return { format, division, tracks, bpm: 60000000 / tempo, timeSig };
+  },
+
+  // Default routing: channel-10 tracks to the drums, other tracks with
+  // notes to the synth.
+  defaultRoute(tr) {
+    if (!tr.notes) return 'off';
+    return [...tr.channels].every(c => c === 10) ? 'drums' : 'synth';
+  },
+
+  // Convert to the card's event list. opts: { routes[], transpose, trim, controllers, programs }
+  convert(smf, opts) {
+    const out = [];
+    const scale = BK.TPQ / smf.division;
+    smf.tracks.forEach((tr, i) => {
+      const route = opts.routes[i];
+      if (route !== 'synth' && route !== 'drums') return;
+      const ch = route === 'drums' ? 9 : 0;
+      for (const e of tr.events) {
+        let type = e.type, d1 = e.d1, d2 = e.d2;
+        if (type === 0x80 || type === 0x90) {
+          if (route === 'synth') { d1 += opts.transpose | 0; if (d1 < 0 || d1 > 127) continue; }
+          if (type === 0x90 && d2 === 0) type = 0x80;
+          if (type === 0x80) d2 = 0;
+        } else if (type === 0xB0 || type === 0xE0) {
+          if (!opts.controllers) continue;
+          if (type === 0xB0 && (d1 === 0 || d1 === 32 || (d1 >= 120))) continue;   // bank select / channel mode
+        } else if (type === 0xC0) {
+          if (!opts.programs) continue;
+        } else {
+          continue;                               // aftertouch etc.
+        }
+        out.push({ tick: Math.round(e.tick * scale), status: type | ch, d1, d2, order: type === 0x80 ? 0 : type === 0x90 ? 2 : 1 });
+      }
+    });
+    // Same tick: note-offs first, then controllers, then note-ons.
+    out.sort((a, b) => a.tick - b.tick || a.order - b.order);
+
+    const barTicks = Math.round(BK.TPQ * 4 * smf.timeSig[0] / smf.timeSig[1]) || 384;
+    const firstNote = out.find(e => (e.status & 0xF0) === 0x90);
+    let start = 0;
+    if (opts.trim && firstNote) start = Math.floor(firstNote.tick / barTicks) * barTicks;
+    const events = out.filter(e => e.tick >= start || (e.status & 0xF0) !== 0x90)
+                      .map(e => ({ ...e, tick: Math.max(0, e.tick - start) }));
+    const last = events.length ? events[events.length - 1].tick + 1 : 1;
+    const length = Math.max(1, Math.ceil(last / barTicks)) * barTicks;
+    const notes = events.filter(e => (e.status & 0xF0) === 0x90).length;
+    return { events, length, barTicks, bars: length / barTicks, notes };
+  },
+
+  // The flash image the card stores: FileHeader (32 bytes) + 8-byte events.
+  fileImage(conv, name) {
+    const n = conv.events.length;
+    if (n > BK.FILE_MAX_EVENTS) throw new Error(`Too many events (${n}; the card holds ${BK.FILE_MAX_EVENTS})`);
+    const img = new Uint8Array(32 + n * 8);
+    const dv = new DataView(img.buffer);
+    conv.events.forEach((e, i) => {
+      const o = 32 + i * 8;
+      dv.setUint32(o, e.tick, true);
+      img[o + 4] = e.status; img[o + 5] = e.d1 & 0x7F; img[o + 6] = e.d2 & 0x7F; img[o + 7] = 0;
+    });
+    dv.setUint32(0, BK.FILE_MAGIC, true);
+    dv.setUint32(4, n, true);
+    dv.setUint32(8, conv.length, true);
+    dv.setUint32(12, BK.fnv(img.subarray(32)), true);
+    const ascii = (name || '').replace(/[^\x20-\x7E]/g, '').slice(0, 16);
+    for (let i = 0; i < ascii.length; i++) img[16 + i] = ascii.charCodeAt(i);
+    return img;
+  },
+
+  // Messages to write an image to a region (after BEGIN).
+  dataMessages(region, img) {
+    const msgs = [];
+    for (let off = 0; off < img.length; off += BK.CHUNK) {
+      const part = Array.from(img.subarray(off, off + BK.CHUNK));
+      msgs.push({ offset: off, end: off + part.length, msg: BK.msg(BK.CMD.DATA, [region, ...BK.num(off, 3), ...BK.pack(part)]) });
+    }
+    return msgs;
+  },
+
+  b64(bytes) { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(s); },
+  unb64(s) { const b = atob(s); const o = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) o[i] = b.charCodeAt(i); return o; },
+};
+if (typeof module !== 'undefined') module.exports = BK;
+</script>
+
+<script>
+(() => {
+const $ = id => document.getElementById(id);
+let access = null, input = null, output = null, info = null, busy = false;
+let waiters = [];               // {test(msg) → bool, resolve, reject, timer}
+let smf = null, conv = null;
+
+function log(s) { const l = $('log'); l.textContent += s + '\n'; l.scrollTop = l.scrollHeight; }
+function setBusy(text, frac) {
+  $('busyText').textContent = text;
+  if (frac !== undefined) $('prog').value = frac;
+}
+function fmtLen(ticks, barTicks = 384) {
+  if (!ticks) return '—';
+  const bars = ticks / barTicks;
+  return (Number.isInteger(bars) ? bars : bars.toFixed(2)) + (bars === 1 ? ' bar' : ' bars');
+}
+
+// ── MIDI ────────────────────────────────────────────────────────────
+function send(bytes) { if (!output) throw new Error('Not connected'); output.send(bytes); }
+
+function waitFor(test, ms = 4000) {
+  return new Promise((resolve, reject) => {
+    const w = { test, resolve, reject };
+    w.timer = setTimeout(() => { waiters = waiters.filter(x => x !== w); reject(new Error('The card didn\'t answer')); }, ms);
+    waiters.push(w);
+  });
+}
+
+function onMessage(ev) {
+  const m = BK.parse(Array.from(ev.data));
+  if (!m) return;
+  if (m.type === 'info') { info = m.info; render(); }
+  for (const w of [...waiters]) {
+    if (w.test(m)) { clearTimeout(w.timer); waiters = waiters.filter(x => x !== w); w.resolve(m); }
+  }
+  for (const h of streamHandlers) h(m);
+}
+const streamHandlers = new Set();
+
+async function hello() {
+  send(BK.msg(BK.CMD.HELLO));
+  await waitFor(m => m.type === 'info', 2000);
+}
+
+function pickPorts() {
+  const ins = [...access.inputs.values()], outs = [...access.outputs.values()];
+  const match = p => /butter\s*knife/i.test(p.name || '');
+  const i = ins.find(match), o = outs.find(match);
+  if (input) input.onmidimessage = null;
+  input = i || null; output = o || null;
+  if (input) input.onmidimessage = onMessage;
+  return !!(input && output);
+}
+
+async function connect() {
+  try {
+    if (!navigator.requestMIDIAccess) { log('This browser has no Web MIDI. Use Chrome or Edge.'); return; }
+    access = access || await navigator.requestMIDIAccess({ sysex: true });
+    access.onstatechange = () => { if (!busy) refreshConnection(); };
+    await refreshConnection(true);
+  } catch (e) {
+    log('Couldn\'t open MIDI: ' + e.message);
+  }
+}
+
+async function refreshConnection(verbose) {
+  const had = !!output;
+  if (!pickPorts()) {
+    info = null; render();
+    if (verbose || had) log('No "Butter Knife" MIDI port found. Is the card plugged in and powered up?');
+    return;
+  }
+  try { await hello(); if (verbose || !had) log('Connected.'); }
+  catch (e) { info = null; render(); log('Found the port but the card didn\'t reply. Try reloading the card.'); }
+}
+
+// ── Transfers ───────────────────────────────────────────────────────
+async function readRegion(region, label) {
+  const chunks = [];
+  let total = 0;
+  const handler = m => {
+    if (m.type === 'data' && m.region === region) {
+      chunks.push(m); total = m.offset + m.bytes.length;
+      setBusy(`Reading ${label}… ${Math.round(total / 1024)} KB`);
+    }
+  };
+  streamHandlers.add(handler);
+  try {
+    send(BK.msg(BK.CMD.READ, [region]));
+    const end = await waitFor(m => m.type === 'end' && m.region === region, 30000);
+    if (end.status !== 0) throw new Error(`The card couldn't read ${label}`);
+    const img = new Uint8Array(end.size);
+    for (const c of chunks) img.set(c.bytes, c.offset);
+    if (total !== end.size) throw new Error(`Incomplete read of ${label} (${total} of ${end.size} bytes)`);
+    return img;
+  } finally {
+    streamHandlers.delete(handler);
+  }
+}
+
+async function writeRegion(region, img, label) {
+  send(BK.msg(BK.CMD.BEGIN, [region, ...BK.num(img.length, 3)]));
+  let a = await waitFor(m => m.type === 'ack' && m.cmd === BK.CMD.BEGIN, 5000);
+  if (a.status !== 0) throw new Error(`The card refused ${label}`);
+  const msgs = BK.dataMessages(region, img);
+  for (let i = 0; i < msgs.length; i++) {
+    send(msgs[i].msg);
+    a = await waitFor(m => m.type === 'ack' && m.cmd === BK.CMD.DATA, 5000);
+    if (a.status !== 0 || a.offset !== msgs[i].end) throw new Error(`Transfer of ${label} failed at byte ${msgs[i].offset}`);
+    setBusy(`Sending ${label}…`, (i + 1) / msgs.length);
+  }
+  send(BK.msg(BK.CMD.END, [region]));
+  a = await waitFor(m => m.type === 'ack' && m.cmd === BK.CMD.END, 10000);
+  if (a.status !== 0) throw new Error(`The card rejected ${label} (checksum or size didn't match)`);
+}
+
+async function task(label, fn) {
+  if (busy) return;
+  busy = true; render();
+  setBusy(label, 0);
+  try { await fn(); setBusy('Done', 1); }
+  catch (e) { setBusy('Failed', 0); log('Error: ' + e.message); }
+  finally {
+    busy = false;
+    try { await hello(); } catch {}
+    render();
+  }
+}
+
+// ── Card panel ──────────────────────────────────────────────────────
+function render() {
+  const on = !!info;
+  $('dot').classList.toggle('on', on);
+  $('connText').textContent = on ? `Connected to ${output.name}` : 'Not connected';
+  $('connectBtn').textContent = on ? 'Reconnect' : 'Connect';
+  for (const id of ['playBtn', 'loopChk', 'backupBtn', 'restoreBtn']) $(id).disabled = !on || busy;
+  $('uploadBtn').disabled = !on || busy || !conv;
+  $('playBtn').textContent = info && info.playing ? 'Stop' : 'Play';
+  if (info) $('loopChk').checked = info.fileLoop;
+  $('projText').textContent = !info ? '' :
+    info.projectSaved ? 'A project is saved on the card.' : 'No project has been saved on the card yet.';
+
+  const tb = $('slots');
+  tb.innerHTML = '';
+  for (let s = 0; s < BK.FILE_SLOTS; s++) {
+    const sl = info ? info.slots[s] : null;
+    const tr = document.createElement('tr');
+    const sel = info && info.fileSel === s + 1;
+    tr.innerHTML = `<td><span class="tag ${sel ? 'sel' : ''}">${s + 1}</span></td>
+      <td>${sl && sl.valid ? escapeHtml(sl.name || '(no name)') : '<span class="muted">empty</span>'}</td>
+      <td class="num hide-sm">${sl && sl.valid ? sl.count : ''}</td>
+      <td class="num">${sl && sl.valid ? fmtLen(sl.length) : ''}</td><td style="text-align:right"></td>`;
+    const cell = tr.lastElementChild;
+    if (sl && sl.valid) {
+      const pick = document.createElement('button');
+      pick.textContent = sel ? 'Playing with patterns' : 'Play with patterns';
+      pick.disabled = busy;
+      pick.onclick = () => { send(BK.msg(BK.CMD.FILE, [sel ? 0 : s + 1, $('loopChk').checked ? 1 : 0])); };
+      const del = document.createElement('button');
+      del.textContent = 'Delete';
+      del.disabled = busy;
+      del.style.marginLeft = '6px';
+      del.onclick = () => {
+        if (!confirm(`Delete "${sl.name || 'file ' + (s + 1)}" from slot ${s + 1}?`)) return;
+        task('Deleting…', async () => {
+          send(BK.msg(BK.CMD.ERASE, [s + 1]));
+          await waitFor(m => m.type === 'ack' && m.cmd === BK.CMD.ERASE, 5000);
+          log(`Slot ${s + 1} cleared.`);
+        });
+      };
+      cell.append(pick, del);
+    }
+    tb.append(tr);
+  }
+}
+function escapeHtml(s) { return s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]); }
+
+// ── Import ──────────────────────────────────────────────────────────
+function currentOpts() {
+  return {
+    routes: [...document.querySelectorAll('#tracks select')].map(s => s.value),
+    transpose: parseInt($('transIn').value, 10) || 0,
+    trim: $('trimChk').checked,
+    controllers: $('ctlChk').checked,
+    programs: $('pcChk').checked,
+  };
+}
+
+function reconvert() {
+  if (!smf) return;
+  try {
+    conv = BK.convert(smf, currentOpts());
+    BK.fileImage(conv, '');            // size check
+    $('convInfo').textContent = `${conv.notes} notes, ${conv.events.length} events, ${conv.bars} ${conv.bars === 1 ? 'bar' : 'bars'}`;
+  } catch (e) {
+    conv = null;
+    $('convInfo').textContent = e.message;
+  }
+  drawRoll();
+  render();
+}
+
+function drawRoll() {
+  const cv = $('roll'), dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  cv.width = w * dpr; cv.height = h * dpr;
+  const g = cv.getContext('2d');
+  g.scale(dpr, dpr);
+  g.clearRect(0, 0, w, h);
+  if (!conv || !conv.events.length) return;
+  const css = getComputedStyle(document.documentElement);
+  const col = { 0: css.getPropertyValue('--synth'), 9: css.getPropertyValue('--drum') };
+  let lo = 127, hi = 0;
+  for (const e of conv.events) if ((e.status & 0xF0) === 0x90) { lo = Math.min(lo, e.d1); hi = Math.max(hi, e.d1); }
+  if (lo > hi) return;
+  lo -= 1; hi += 1;
+  const x = t => t / conv.length * w, y = n => h - (n - lo + 1) / (hi - lo + 1) * h;
+  const nh = Math.max(2, h / (hi - lo + 1) - 1);
+  g.strokeStyle = css.getPropertyValue('--line');
+  for (let b = 1; b < conv.bars; b++) { g.beginPath(); g.moveTo(x(b * conv.barTicks), 0); g.lineTo(x(b * conv.barTicks), h); g.stroke(); }
+  const open = new Map();
+  const bar = (ch, n, t0, t1) => { g.fillStyle = col[ch]; g.fillRect(x(t0), y(n), Math.max(2, x(t1) - x(t0)), nh); };
+  for (const e of conv.events) {
+    const type = e.status & 0xF0, ch = e.status & 0x0F, key = ch * 128 + e.d1;
+    if (type === 0x90) { if (open.has(key)) bar(ch, e.d1, open.get(key), e.tick); open.set(key, e.tick); }
+    else if (type === 0x80 && open.has(key)) { bar(ch, e.d1, open.get(key), e.tick); open.delete(key); }
+  }
+  for (const [key, t0] of open) bar(Math.floor(key / 128), key % 128, t0, conv.length);
+}
+
+async function loadFile(f) {
+  try {
+    smf = BK.parseSMF(await f.arrayBuffer());
+  } catch (e) {
+    smf = null; conv = null; $('importBody').hidden = true;
+    $('fileInfo').textContent = e.message;
+    render();
+    return;
+  }
+  const ts = smf.timeSig;
+  $('fileInfo').textContent = `${smf.tracks.length} track${smf.tracks.length === 1 ? '' : 's'}, ` +
+    `${Math.round(smf.bpm)} BPM, ${ts[0]}/${ts[1]} in the file (the card plays at its own tempo)`;
+  $('nameIn').value = f.name.replace(/\.(mid|midi|rmi)$/i, '').replace(/[^\x20-\x7E]/g, '').slice(0, 16);
+  const tb = $('tracks');
+  tb.innerHTML = '';
+  smf.tracks.forEach((tr, i) => {
+    const row = document.createElement('tr');
+    const chs = [...tr.channels].sort((a, b) => a - b).join(', ') || '—';
+    row.innerHTML = `<td>${escapeHtml(tr.name || 'Track ' + (i + 1))}</td><td class="hide-sm">${chs}</td><td class="num">${tr.notes}</td><td></td>`;
+    const sel = document.createElement('select');
+    sel.innerHTML = '<option value="synth">Synth (ch 1)</option><option value="drums">Drums (ch 10)</option><option value="off">Off</option>';
+    sel.value = BK.defaultRoute(tr);
+    sel.onchange = reconvert;
+    row.lastElementChild.append(sel);
+    tb.append(row);
+  });
+  $('importBody').hidden = false;
+  reconvert();
+}
+
+async function upload() {
+  if (!conv) return;
+  const slot = parseInt($('slotSel').value, 10);
+  const name = $('nameIn').value;
+  const old = info && info.slots[slot - 1];
+  if (old && old.valid && !confirm(`Replace "${old.name || 'file ' + slot}" in slot ${slot}?`)) return;
+  await task(`Sending to slot ${slot}…`, async () => {
+    const img = BK.fileImage(conv, name);
+    await writeRegion(slot, img, `"${name}"`);
+    log(`"${name}" is in slot ${slot} (${conv.events.length} events, ${conv.bars} bars).`);
+  });
+}
+
+// ── Backup / restore ────────────────────────────────────────────────
+async function backup() {
+  await task('Making a backup…', async () => {
+    const project = await readRegion(0, 'the project');
+    const files = [];
+    for (let s = 0; s < BK.FILE_SLOTS; s++) {
+      const sl = info && info.slots[s];
+      if (!sl || !sl.valid) continue;
+      const img = await readRegion(s + 1, `file ${s + 1}`);
+      files.push({ slot: s + 1, name: sl.name, data: BK.b64(img) });
+    }
+    const doc = { format: 'butter-knife-backup', version: 1, created: new Date().toISOString(),
+                  project: BK.b64(project), files };
+    const blob = new Blob([JSON.stringify(doc, null, 1)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `butter-knife-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    log(`Backup saved: project + ${files.length} MIDI file${files.length === 1 ? '' : 's'}.`);
+  });
+}
+
+async function restore(f) {
+  let doc;
+  try { doc = JSON.parse(await f.text()); } catch { log('That file isn\'t a backup.'); return; }
+  if (!doc || doc.format !== 'butter-knife-backup' || !doc.project) { log('That file isn\'t a Butter Knife backup.'); return; }
+  const withFiles = $('restoreFilesChk').checked;
+  if (!confirm('Restore this backup? It replaces the patterns, song and settings on the card' +
+               (withFiles ? ', and all four MIDI file slots.' : '.'))) return;
+  await task('Restoring…', async () => {
+    await writeRegion(0, BK.unb64(doc.project), 'the project');
+    log('Project restored and loaded.');
+    if (!withFiles) return;
+    for (let s = 1; s <= BK.FILE_SLOTS; s++) {
+      const f = (doc.files || []).find(x => x.slot === s);
+      if (f) { await writeRegion(s, BK.unb64(f.data), `file ${s}`); log(`File ${s} "${f.name}" restored.`); }
+      else {
+        send(BK.msg(BK.CMD.ERASE, [s]));
+        await waitFor(m => m.type === 'ack' && m.cmd === BK.CMD.ERASE, 5000);
+      }
+    }
+  });
+}
+
+// ── Wiring ──────────────────────────────────────────────────────────
+$('connectBtn').onclick = connect;
+$('playBtn').onclick = () => send(BK.msg(BK.CMD.TRANSPORT, [info && info.playing ? 0 : 1]));
+$('loopChk').onchange = () => send(BK.msg(BK.CMD.FILE, [info ? info.fileSel : 0, $('loopChk').checked ? 1 : 0]));
+$('fileIn').onchange = e => { if (e.target.files[0]) loadFile(e.target.files[0]); };
+for (const id of ['transIn', 'trimChk', 'ctlChk', 'pcChk']) $(id).addEventListener('change', reconvert);
+$('uploadBtn').onclick = upload;
+$('backupBtn').onclick = backup;
+$('restoreBtn').onclick = () => $('restoreIn').click();
+$('restoreIn').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) restore(f); };
+window.addEventListener('resize', drawRoll);
+setInterval(() => { if (output && !busy) { try { send(BK.msg(BK.CMD.HELLO)); } catch {} } }, 1500);
+render();
+if (navigator.permissions) {
+  navigator.permissions.query({ name: 'midi', sysex: true }).then(p => { if (p.state === 'granted') connect(); }).catch(() => {});
+}
+})();
+</script>
+</body>
+</html>
