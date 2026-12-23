@@ -87,7 +87,7 @@ If any solver fails to reach the exit within its step budget, that path silently
 
 ## Web app
 
-`web/index.html` is a live visualizer and settings page. It needs Chrome or Edge (Web MIDI), and a USB-C data cable to the card. Open it, pick the card and click Connect.
+`web/index.html` is a live visualizer and settings page. It needs Chrome or Edge (Web MIDI), and a USB-C data cable to the card. Open it and click Connect: the page asks each MIDI port which one is the card, and selects it. That works even if the computer lists the card under another name (macOS can keep showing the name of firmware that was on the card before). You can also pick a port by hand.
 
 It shows the maze with both paths (Path A solid, Path B dashed) and a live cursor for each, plus a settings panel.
 
