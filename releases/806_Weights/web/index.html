@@ -763,16 +763,110 @@ async function connect() {
   say('The browser will ask to use MIDI devices with SysEx: choose Allow. The card shows up as “Weights”.');
   try { link.access = await navigator.requestMIDIAccess({ sysex: true }); }
   catch (e) { say('MIDI access was refused (' + (e && e.message || e) + '). Allow MIDI with SysEx for this page, then try again.', true); return; }
-  link.access.onstatechange = () => scanPorts();
+  link.access.onstatechange = portsChanged;
   $('btn-rescan').hidden = false;
   scanPorts();
 }
 
-function scanPorts() {
+// ---- Finding the card
+// The port's name is only a hint.  Workshop cards share one USB ID, and macOS
+// can go on showing the name of whatever firmware was on a card before, so
+// ask each port (HELLO) and use the one that answers as this card.  The name
+// decides who is asked first.
+const SYSTEM_PORT = /iac driver|midi through|network session|wavetable|loopmidi|loopbe/i;
+const finder = { ports: '', busy: false, again: false, askAll: false };
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const connectedPorts = (map) => [...map.values()].filter(p => p.state !== 'disconnected');
+const portList = () => [link.access.inputs, link.access.outputs].map(m => connectedPorts(m).map(p => p.id).sort().join()).join('|');
+
+// Is this message the card's answer to HELLO, a STATE?  0 no, 2 yes, 1 from
+// firmware that speaks another version of the protocol (only from a port with
+// the card's name, as the Graphic Osc card uses the same ID).
+function answerFrom(m, port) {
+  if (m[0] !== SYSEX_MFR || m[1] !== SYSEX_PRODUCT || m[2] !== CMD.STATE) return 0;
+  if (m[3] === PROTOCOL_VERSION && m.length === 3 + 4 + NPAGES * NF) return 2;
+  return isCardName(port.name) ? 1 : 0;
+}
+
+// Send the question to one output, and listen on every input: resolves to
+// { in, out, answer }, or null if nothing answers in time.
+function askPort(out, ins, ms) {
+  return new Promise((resolve) => {
+    const stops = [];
+    const finish = (r) => { clearTimeout(timer); stops.forEach(f => f()); resolve(r); };
+    const timer = setTimeout(() => finish(null), ms);
+    for (const p of ins) {
+      let buf = null;
+      const hear = (ev) => {
+        for (const b of ev.data) {
+          if (b === 0xF0) buf = [];
+          else if (b === 0xF7) {
+            const answer = buf ? answerFrom(buf, p) : 0;
+            buf = null;
+            if (answer) { finish({ in: p, out, answer }); return; }
+          } else if (b < 0x80) { if (buf) buf.push(b); }
+          else if (b < 0xF8) buf = null;
+        }
+      };
+      p.addEventListener('midimessage', hear);
+      stops.push(() => p.removeEventListener('midimessage', hear));
+    }
+    if (out) try { out.send(sysex(CMD.HELLO, [])); } catch (e) { finish(null); }
+  });
+}
+
+async function findCard() {
+  const usable = (p) => !SYSTEM_PORT.test(p.name || '') && !is8mu(p);
+  const ins = connectedPorts(link.access.inputs).filter(usable), outs = connectedPorts(link.access.outputs).filter(usable);
+  if (!ins.length || !outs.length) return null;
+  const opened = [...ins, ...outs].filter(p => p.connection === 'closed');
+  // An input must be open before the question goes out, or the answer is missed
+  await Promise.all(ins.map(p => Promise.race([p.open().catch(() => {}), sleep(1000)])));
+  const rank = (p) => isCardName(p.name) ? 0 : 1;
+  outs.sort((a, b) => rank(a) - rank(b));
+  let found = null;
+  for (const out of outs) {
+    const a = await askPort(out, ins, 300);
+    if (a && (!found || a.answer > found.answer)) found = a;
+    if (found && found.answer === 2) break;
+  }
+  // Let go of the others: on Windows an open port is closed to other programs
+  for (const p of opened) if (!found || (p !== found.in && p !== found.out)) p.close().catch(() => {});
+  return found;
+}
+
+// Look for the card again from scratch (Connect and Rescan)
+function scanPorts() { finder.askAll = true; return lookForCard(); }
+
+// A port came or went.  Opening and closing ports lands here too: ignore that.
+function portsChanged(ev) {
+  const p = ev && ev.port;
+  if (p && p.state === 'disconnected' && [link.card.in, link.card.out].some(c => c && c.id === p.id)) link.cardOnline = false;
+  if (portList() !== finder.ports) lookForCard();
+}
+
+async function lookForCard() {
+  if (finder.busy) { finder.again = true; return; }
+  finder.busy = true;
+  try {
+    do {
+      finder.again = false;
+      finder.ports = portList();
+      // A card already found stays, unless asked to look again
+      let card = !finder.askAll && link.cardOnline ? { in: link.card.in, out: link.card.out } : null;
+      finder.askAll = false;
+      if (!card) { say('Looking for the card…'); card = await findCard(); }
+      if (!finder.again) usePorts(card);
+    } while (finder.again);
+  } finally { finder.busy = false; }
+}
+
+// Set the page up for the card found (or null) and any 8mu
+function usePorts(card) {
   const acc = link.access; if (!acc) return;
   const ins = [...acc.inputs.values()].filter(p => p.state !== 'disconnected');
   const outs = [...acc.outputs.values()].filter(p => p.state !== 'disconnected');
-  const cardIn = ins.find(p => isCardName(p.name)) || null, cardOut = outs.find(p => isCardName(p.name)) || null;
+  const cardIn = card && card.in, cardOut = card && card.out;
   const muIns = ins.filter(is8mu), muOuts = outs.filter(is8mu);
   const unrecognised = ins.filter(p => p !== cardIn && !muIns.includes(p));
 

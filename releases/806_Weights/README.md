@@ -157,6 +157,10 @@ plugged into the Computer's USB socket and the module power-cycled, and press
 **Connect card & 8mu**. It's a single file and needs no network. The page
 reads the faders from the card, then sends every edit as it's made.
 
+The editor finds the card by asking each MIDI port, not by its name, so it
+connects even if the computer lists the card under another name. (macOS can
+keep showing the name of firmware that was on the card before.)
+
 - **Now playing.** The scale, clock, slew and envelope settings live from the
   card (a dotted outline while a knob is waiting to pick up), and each voice's
   note, voltage, gate, ratchet and envelope. **Internal tempo** sets the
