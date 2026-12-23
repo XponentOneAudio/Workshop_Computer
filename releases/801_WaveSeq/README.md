@@ -85,6 +85,10 @@ controls.
 Open [`web/index.html`](web/index.html) in Chrome or Edge. It's a single file
 and needs no network. Safari and iOS can't do WebMIDI with SysEx.
 
+The editor finds the card by asking each MIDI port, not by its name, so it
+connects even if the computer lists the card under another name. (macOS can
+keep showing the name of firmware that was on the card before.)
+
 Plug the computer into the Computer's USB socket with a data cable,
 power-cycle the module, and press **Connect card & 8mu**. The page reads the
 sequence from the card (the card is the source of truth), then sends every
