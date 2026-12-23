@@ -172,6 +172,10 @@ editor draws the tape with each head at its live delay, shows the tempo and
 the knobs, and lets you edit every page, freeze and tap. An 8mu plugged into
 the computer is passed on to the card through the editor.
 
+The editor finds the card by asking each MIDI port, not by its name, so it
+connects even if the computer lists the card under another name. (macOS can
+keep showing the name of firmware that was on the card before.)
+
 With two 8mus and several Workshop editors open (8Heads, MatrixVerb,
 CVSeq, WaveSeq), each 8mu drives one editor and each editor uses one 8mu: it
 takes the one it had last time if that's free, otherwise any free one. The
