@@ -194,6 +194,10 @@ layout when it connects, then shows the card's register, knobs and switch about 
 Documented in full in [`sysex.h`](sysex.h). Every message is `F0 7D 50 <cmd> … F7`
 (`50` is 'P'); the card shows up as a MIDI device named **Turing's Palette**.
 
+The editor finds the card by asking each MIDI port, not by its name, so it
+connects even if the computer lists the card under another name. (macOS can
+keep showing the name of firmware that was on the card before.)
+
 | Cmd | Direction | Data |
 |---|---|---|
 | `01` HELLO | editor → card | card replies with STATE and SLOTS |
