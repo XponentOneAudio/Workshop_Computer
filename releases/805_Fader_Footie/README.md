@@ -35,6 +35,10 @@ has not yet been tried on a Workshop Computer with a real 8mu.
 
 The page plays without a card (no voltages, of course) and without an 8mu.
 
+The editor finds the card by asking each MIDI port, not by its name, so it
+connects even if the computer lists the card under another name. (macOS can
+keep showing the name of firmware that was on the card before.)
+
 When it finds an 8mu, the page sends it the same identify message as the
 Computer's own 8mu driver (`EightMU.h`). That makes the 8mu load its default
 setup (faders CC 34-41, buttons C2-C5) and switches off its bank buttons
