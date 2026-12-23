@@ -203,6 +203,10 @@ Open **`web/index.html`** in Chrome or Edge (it is a single file, needs no netwo
 repo's web-editor deploy, or from anywhere else you can host a static file). Use a USB-C **data** cable and close anything else that might be using the card or
 8mu. Safari and iOS cannot do WebMIDI with SysEx.
 
+The editor finds the card by asking each MIDI port, not by its name, so it
+connects even if the computer lists the card under another name. (macOS can
+keep showing the name of firmware that was on the card before.)
+
 - **Waveform, left.** The wave the faders define, drawn with the card's own renderer logic (levels, times,
   curves, fold and the brightness / odd-even / formant tone controls). The page you are on is highlighted on it:
   page 1 puts a numbered dot on each stage's level, page 2 shades each stage by how long it lasts (as a percentage
