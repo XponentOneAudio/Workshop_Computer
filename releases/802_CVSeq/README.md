@@ -208,6 +208,10 @@ plugged into the Computer's USB socket and the module power-cycled, and press
 **Connect card & 8mu**. It's a single file and needs no network. The page reads
 the sequence from the card, then sends every edit as it's made.
 
+The editor finds the card by asking each MIDI port, not by its name, so it
+connects even if the computer lists the card under another name. (macOS can
+keep showing the name of firmware that was on the card before.)
+
 From the top (each section has a − button by its heading that folds it away,
 and + to bring it back; the browser remembers which are folded):
 
